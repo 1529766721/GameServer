@@ -16,9 +16,9 @@ final class Arena implements AutoCloseable {
   static class Peer {
     final Channel channel;
     final boolean web;
-    final AtomicReference<Battle.Input> pending = new AtomicReference<>();
+    volatile RoomInputs<Peer> inputs;
     volatile String name;
-    volatile boolean playing, working;
+    volatile boolean working;
     long deadline;
     int rate;
 
@@ -59,6 +59,7 @@ final class Arena implements AutoCloseable {
   private final long waitMs;
   private final LongAdder frames = new LongAdder(),
       slow = new LongAdder(),
+      droppedInputs = new LongAdder(),
       failed = new LongAdder();
   private final AtomicLong maxMicros = new AtomicLong();
   private int cursor;
@@ -92,8 +93,14 @@ final class Arena implements AutoCloseable {
         slow.sum(),
         "maxShardMicros",
         maxMicros.get(),
+        "droppedInputs",
+        droppedInputs.sum(),
         "failedSettlements",
         failed.sum());
+  }
+
+  void enqueue(RoomInputs<Peer> inputs, Peer p, Battle.Input input) {
+    if (!inputs.offer(p.name, p, input)) droppedInputs.increment();
   }
 
   void auth(Peer p, String name, String password, boolean create) {
@@ -120,7 +127,7 @@ final class Arena implements AutoCloseable {
                   p.name = name;
                   Peer old = online.put(name, p);
                   if (old != null) {
-                    old.playing = false;
+                    old.inputs = null;
                     old.send("kick", "账号在其他窗口登录");
                     old.channel.close();
                   }
@@ -139,6 +146,7 @@ final class Arena implements AutoCloseable {
   }
 
   void disconnect(Peer p) {
+    p.inputs = null;
     lobby.execute(
         () -> {
           if (p.name == null || !online.remove(p.name, p)) return;
@@ -254,6 +262,7 @@ final class Arena implements AutoCloseable {
   private final class Room {
     final Shard shard;
     final Battle game;
+    final RoomInputs<Peer> inputs = new RoomInputs<>();
     final Map<String, Peer> peers = new HashMap<>();
     final List<String> humans;
     Battle.Frame previous;
@@ -274,9 +283,8 @@ final class Arena implements AutoCloseable {
 
     void attach(Peer p) {
       game.reset(p.name);
-      p.pending.set(null);
-      p.playing = true;
       peers.put(p.name, p);
+      p.inputs = inputs;
       p.send(
           "start",
           Map.of(
@@ -294,10 +302,7 @@ final class Arena implements AutoCloseable {
     }
 
     void step() {
-      for (Peer p : peers.values()) {
-        var in = p.pending.getAndSet(null);
-        if (in != null) game.accept(p.name, in);
-      }
+      inputs.drain(peers, game);
       game.step();
       if (game.over() || previous == null || game.frameTick() % 2 == 0) broadcast();
     }
@@ -345,7 +350,7 @@ final class Arena implements AutoCloseable {
             routes.remove(n, room);
             Peer p = online.get(n);
             if (p != null) {
-              p.playing = false;
+              p.inputs = null;
               p.send("end", rows);
             }
           }

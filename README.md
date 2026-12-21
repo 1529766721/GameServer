@@ -2,16 +2,13 @@
 
 Java 21 与 Netty 实现的 5V5 俯视角实时射击游戏。浏览器直接游玩，也提供走独立 TCP 协议的 Java 机器人。单进程运行，所有人共享服务器计算出的战斗结果。适合在本机学习网络、线程、实时模拟与事务。
 
+## 玩家输入如何进入战斗
+
+Netty 的 InputHandler 将玩家输入投递到所属房间的有界 FIFO 队列。房间固定在一个分片线程上，每帧按入队顺序处理最多 64 条消息，随后推进一次战斗。队列容量为 256，满时拒绝新输入并记录 droppedInputs。详见 [架构与线程](docs/01-architecture.md)。
+
 ## 第一次上手
 
-完整压缩包附带已构建的 `server/target/server-1.0.jar`。装好 Java 21 后，在解压出的 GameServer 目录运行。
-
-```sh
-java -version
-java -jar server/target/server-1.0.jar
-```
-
-从源码构建使用 JDK 21 和 Maven 3.9，在有根 pom.xml 的目录执行。
+本压缩包提供源码，未附带预构建的 JAR。从源码构建使用 JDK 21 和 Maven 3.9，在有根 pom.xml 的目录执行。
 
 ```sh
 mvn clean package

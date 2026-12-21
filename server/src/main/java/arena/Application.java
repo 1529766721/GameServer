@@ -184,18 +184,12 @@ final class Network implements AutoCloseable {
       switch (r.op()) {
         case "ping" -> p.send("pong", true);
         case "input" -> {
-          if (!p.playing || r.seq() <= last) return;
+          // 只读取一次房间队列引用，避免切换对局时将旧输入投到新房间。
+          var inputs = p.inputs;
+          if (inputs == null || r.seq() <= last) return;
           last = r.seq();
-          // 移动取最新方向。保留两个 Tick 之间短按的开火和换弹边沿。
-          p.pending.updateAndGet(
-              prev ->
-                  new Battle.Input(
-                      r.seq(),
-                      r.dx(),
-                      r.dy(),
-                      r.angle(),
-                      r.fire() || prev != null && prev.fire(),
-                      r.reload() || prev != null && prev.reload()));
+          arena.enqueue(
+              inputs, p, new Battle.Input(r.seq(), r.dx(), r.dy(), r.angle(), r.fire(), r.reload()));
         }
         case "login", "register" -> {
           if (now < nextControl) {

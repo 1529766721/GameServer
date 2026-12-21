@@ -33,8 +33,8 @@ sequenceDiagram
     L->>B: 路由玩家并交接房间
     B-->>C: start 和 frame
     C->>N: input
-    N->>N: 合并未消费输入
-    B->>B: 每帧取出输入并更新战斗
+    N->>B: 向该房间的 RoomInputs 投递消息
+    B->>B: 每帧按入队顺序处理输入，再推进一次战斗
     B-->>C: delta 或 frame
     B->>L: 对局结束，移除路由
     L-->>C: end
@@ -45,22 +45,24 @@ sequenceDiagram
 
 打开 IDEA，给下列位置加断点。断点属性选暂停当前线程，观察调试窗口的线程名。暂停太久会引发心跳超时，建议同时使用非暂停日志断点。
 
-1. `Network.InputHandler.channelRead0`。一个连接有独立 Pipeline。EventLoop 可以照看多个连接。这里收到的 TCP 缓冲区由 SimpleChannelInboundHandler 自动释放，跨线程只传数值或字符串。
+1. `Network.InputHandler.channelRead0`。一个连接有独立 Pipeline。EventLoop 可以照看多个连接。这里收到的 TCP 缓冲区由 SimpleChannelInboundHandler 自动释放，跨线程传递玩家名、连接身份和不可变的 Battle.Input，不传 ByteBuf。
 2. `Arena.auth`。密码校验交给固定四个工作线程，等待队列容量 256。耗时工作结束后回到 lobby，才写 online。数据库繁忙时拒绝新任务并提示用户。
 3. `Arena.command`。waiting 是 LinkedHashMap，重复点击匹配使用 putIfAbsent，不会把排队时间刷新。取消与成局谁先生效由大厅的执行顺序决定。
 4. `Arena.match`。大厅按轮询选一个 Shard，先登记 routes，再把房间交给对应的单线程调度器。双方按照进入顺序交替分队，当前没有按段位排序。
 5. `Room.step`。观察线程名 battle-0 或 battle-1。每个分片可以持有多个房间，同一分片的房间依次执行。一个慢房间会影响同分片的其他房间。
 6. `Battle.advance` 和 `Battle.hit`。网络线程不直接扣血。调试时看 Player 中的 hp、cooldown、ammo 如何变化，最后在 Room.broadcast 比较快照。
 
-## 为什么没有给每次移动建一条队列消息
+## 从 Channel 到房间消息队列
 
-登录、取消、加入、断开属于离散事件，必须处理顺序。大厅和战斗调度器使用各自的任务队列，当前没有统一的全局队列上限。移动属于持续状态。若客户端在同一帧内先后发送向左、停止、向右三条输入，下一帧按向右计算一次。每个连接只有一个 AtomicReference 槽，写入和取出是原子的。输入序号单调递增，短按开火或换弹通过布尔合并保留一次。每帧取走后清空。
+每条连接有自己的 Channel 和 Pipeline。Worker EventLoop 可以负责多条连接。InputHandler 校验输入序号，读取 Peer.inputs，使用 offer 向当前房间共享的 ArrayBlockingQueue 投递一条消息。多个网络线程生产，固定的分片线程消费。登录、匹配和结算仍走各自的执行器。
 
-这种取舍会丢掉同一 Tick 内的多次点击。对装备交易、领取奖励等必须逐项执行的命令，不能照搬。可以给每个房间单独使用有界 MPSC 队列，定义拒绝、去重和超时规则。
+每个房间最多缓存 256 条输入。满队列时拒绝新输入，/metrics 的 droppedInputs 加一，EventLoop 不等待腾出容量。这个策略可能丢失短按操作。每帧开始时 RoomInputs.drain 取队列长度与 64 的较小值作为本次预算，余下消息下帧处理，避免持续入队拖住同分片其他房间。容量和预算是初始参数，需结合压测调整。
+
+房间按 FIFO 顺序取消息，检查账号当前绑定的 Peer 与消息来源是否为同一个对象，跳过已移除或已被接管的连接。每条有效输入交给 Battle.accept，随后只调用一次 Battle.step。同帧移动取最后方向，开火和换弹各保留一次触发。逐条接收输入不会让角色一帧移动多次，也不保证每次点击都发射一颗子弹。
 
 ## 重连时谁还能改数据
 
-online、waiting、routes 仅由 lobby 修改。Peer 保存连接及输入槽，Room.peers 和 Battle 玩家状态由房间线程管理。登录同一账号时，大厅替换旧 Peer 并通知旧客户端断开。迟到的关闭事件用 remove(name, oldPeer) 条件删除，因此不会误删新连接。对应房间执行 join 时重置旧的输入和确认序号，但保留原位置、生命和战绩，再发一份完整快照。
+online、waiting、routes 仅由 lobby 修改。Peer 保存连接和当前房间的队列引用，Room.peers 和 Battle 玩家状态由房间线程管理。登录同一账号时，大厅替换旧 Peer 并通知旧客户端断开。迟到的关闭事件用 remove(name, oldPeer) 条件删除，因此不会误删新连接。对应房间执行 join 时重置旧的输入和确认序号，但保留原位置、生命和战绩，再发一份完整快照。
 
 练习时把断点放在 disconnect，同时用第二个窗口登录同一账号。观察 oldPeer 与当前 online 记录的对象身份。再比较“断网后登录”和“结束后登录”两条路径，前者仍能命中 routes，后者进入大厅。
 
