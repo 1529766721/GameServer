@@ -1,0 +1,12 @@
+syntax = "proto3";
+package arena;
+message Request {
+  string op = 1;
+  string name = 2;
+  string password = 3;
+  double dx = 4;
+  double dy = 5;
+  double angle = 6;
+  bool fire = 7;
+  bool reload = 8;
+}

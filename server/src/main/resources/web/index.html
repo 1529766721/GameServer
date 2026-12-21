@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>岸线行动 · Arena</title><link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header><strong><i></i> 岸线行动 <small>ARENA / 05</small></strong><span id="status">正在连接</span></header>
+<main>
+  <div id="hud" hidden><b id="blue">00</b><time id="time">05:00</time><b id="red">00</b></div>
+  <canvas width="1200" height="720" id="map"></canvas>
+  <section id="panel">
+    <div class="card">
+      <label class="tag">05 / TEAM DEATHMATCH</label>
+      <h1 id="title">进入战区</h1>
+      <p id="hint">5V5 团队竞技 · 训练港</p>
+      <form id="auth">
+        <input id="name" autocomplete="username" required pattern="[A-Za-z0-9_]{3,16}" placeholder="账号 · 3–16 位字母、数字或下划线">
+        <input id="password" type="password" autocomplete="current-password" required minlength="8" maxlength="80" placeholder="测试密码 · 至少 8 位">
+        <div class="row"><button value="login">登录</button><button class="ghost" value="register">注册并登录</button></div>
+      </form>
+      <div id="lobby" hidden>
+        <button id="match">开始匹配　→</button>
+        <button id="cancel" class="ghost" hidden>取消匹配</button>
+        <div class="row"><button id="stats" class="ghost">战绩与排行</button><button id="logout" class="ghost">切换账号</button></div>
+      </div>
+      <div id="notice" role="status"></div>
+    </div>
+    <aside id="intel"><span>MAP　/　01</span><h2>训练港</h2><p>掩体 · 双侧通道 · 中央交火区</p></aside>
+  </section>
+  <div id="life" hidden></div>
+  <dialog id="board"><button id="close" class="ghost">关闭　×</button><h3>积分榜</h3><pre id="ranks"></pre><h3>最近五场</h3><pre id="history"></pre></dialog>
+</main>
+<footer><span><kbd>W A S D</kbd> 移动　 <kbd>鼠标</kbd> 瞄准 / 按住开火　 <kbd>R</kbd> 换弹</span><span id="info">30 Hz　/　SERVER</span></footer>
+<script src="/game.js"></script>
+</body></html>

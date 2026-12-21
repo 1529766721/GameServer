@@ -1,0 +1,234 @@
+package arena;
+
+import static arena.Arena.JSON;
+import static java.nio.charset.StandardCharsets.UTF_8;
+
+import io.netty.bootstrap.ServerBootstrap;
+import io.netty.buffer.*;
+import io.netty.channel.*;
+import io.netty.channel.group.*;
+import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.socket.*;
+import io.netty.channel.socket.nio.NioServerSocketChannel;
+import io.netty.handler.codec.LengthFieldBasedFrameDecoder;
+import io.netty.handler.codec.http.*;
+import io.netty.handler.codec.http.websocketx.*;
+import io.netty.handler.timeout.*;
+import io.netty.util.concurrent.GlobalEventExecutor;
+import java.io.*;
+import java.util.*;
+import java.util.concurrent.TimeUnit;
+import org.springframework.boot.*;
+import org.springframework.context.annotation.*;
+
+@Configuration(proxyBeanMethods = false)
+public class Application {
+  public static void main(String[] args) throws Exception {
+    if (args.length > 0 && args[0].equals("robot")) {
+      Robot.main(Arrays.copyOfRange(args, 1, args.length));
+      return;
+    }
+    SpringApplication app = new SpringApplication(Application.class);
+    app.setWebApplicationType(WebApplicationType.NONE);
+    app.setBannerMode(Banner.Mode.OFF);
+    app.run(args);
+  }
+
+  static String env(String key, String def) {
+    return System.getenv().getOrDefault(key, def);
+  }
+
+  @Bean
+  Store store() throws Exception {
+    return new Store(
+        env("DB_URL", "jdbc:h2:./data/arena;MODE=MySQL"),
+        env("DB_USER", "sa"),
+        env("DB_PASSWORD", ""),
+        env("REDIS_HOST", ""));
+  }
+
+  @Bean
+  Arena arena(Store store) {
+    return new Arena(store);
+  }
+
+  @Bean
+  Network network(Arena arena) throws Exception {
+    return new Network(
+        arena,
+        env("BIND", "127.0.0.1"),
+        Integer.parseInt(env("WEB_PORT", "8080")),
+        Integer.parseInt(env("TCP_PORT", "9090")));
+  }
+}
+
+final class Network implements AutoCloseable {
+  private final EventLoopGroup boss = new NioEventLoopGroup(1), workers = new NioEventLoopGroup(4);
+  private final ChannelGroup all = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
+  private final Map<String, byte[]> assets = new HashMap<>();
+  private final Arena arena;
+  final int webPort, tcpPort;
+
+  Network(Arena arena, String bind, int web, int tcp) throws Exception {
+    this.arena = arena;
+    try {
+      for (String file : List.of("index.html", "game.js", "style.css")) {
+        try (var stream = getClass().getResourceAsStream("/web/" + file)) {
+          assets.put("/" + file, stream.readAllBytes());
+        }
+      }
+      webPort = listen(bind, web, true);
+      tcpPort = listen(bind, tcp, false);
+      System.out.printf("Arena | http://%s:%d | TCP %d%n", bind, webPort, tcpPort);
+    } catch (Exception e) {
+      close();
+      throw e;
+    }
+  }
+
+  static LengthFieldBasedFrameDecoder framer() {
+    return new LengthFieldBasedFrameDecoder(4096, 12, 4, 0, 0);
+  }
+
+  private int listen(String bind, int port, boolean web) throws Exception {
+    Channel server =
+        new ServerBootstrap()
+            .group(boss, workers)
+            .channel(NioServerSocketChannel.class)
+            .childOption(ChannelOption.TCP_NODELAY, true)
+            .childHandler(
+                new ChannelInitializer<SocketChannel>() {
+                  protected void initChannel(SocketChannel ch) {
+                    all.add(ch);
+                    var p = ch.pipeline().addLast(new IdleStateHandler(35, 0, 0));
+                    if (web)
+                      p.addLast(
+                          new HttpServerCodec(),
+                          new HttpObjectAggregator(8192),
+                          new Pages(),
+                          new WebSocketServerProtocolHandler("/ws", null, false, 4096));
+                    else p.addLast(framer());
+                    p.addLast(new InputHandler(new Arena.Peer(ch, web)));
+                  }
+                })
+            .bind(bind, port)
+            .sync()
+            .channel();
+    all.add(server);
+    return ((java.net.InetSocketAddress) server.localAddress()).getPort();
+  }
+
+  private final class Pages extends SimpleChannelInboundHandler<FullHttpRequest> {
+    protected void channelRead0(ChannelHandlerContext ctx, FullHttpRequest req) {
+      String path = new QueryStringDecoder(req.uri()).path();
+      if (path.equals("/ws")) {
+        String origin = req.headers().get("Origin"), host = req.headers().get("Host");
+        if (origin != null
+            && !origin.equals("http://" + host)
+            && !origin.equals("https://" + host)) {
+          ctx.close();
+          return;
+        }
+        ctx.fireChannelRead(req.retain());
+        return;
+      }
+      if (path.equals("/")) path = "/index.html";
+      byte[] body =
+          path.equals("/metrics") ? JSON.toJson(arena.metrics()).getBytes(UTF_8) : assets.get(path);
+      var result =
+          new DefaultFullHttpResponse(
+              HttpVersion.HTTP_1_1,
+              body == null ? HttpResponseStatus.NOT_FOUND : HttpResponseStatus.OK,
+              body == null ? Unpooled.EMPTY_BUFFER : Unpooled.wrappedBuffer(body));
+      String mime =
+          path.endsWith(".js")
+              ? "application/javascript"
+              : path.endsWith(".css")
+                  ? "text/css"
+                  : path.equals("/metrics") ? "application/json" : "text/html";
+      result
+          .headers()
+          .set("Content-Type", mime + "; charset=utf-8")
+          .setInt("Content-Length", result.content().readableBytes())
+          .set("Connection", "close");
+      ctx.writeAndFlush(result).addListener(ChannelFutureListener.CLOSE);
+    }
+  }
+
+  private final class InputHandler extends SimpleChannelInboundHandler<Object> {
+    final Arena.Peer p;
+    int last;
+    long nextControl;
+
+    InputHandler(Arena.Peer peer) {
+      p = peer;
+    }
+
+    protected void channelRead0(ChannelHandlerContext ctx, Object msg) throws Exception {
+      long now = System.nanoTime();
+      if (now > p.deadline) {
+        p.deadline = now + 1_000_000_000L;
+        p.rate = 0;
+      }
+      if (++p.rate > 90) {
+        ctx.close();
+        return;
+      }
+      Wire.Request r;
+      if (msg instanceof TextWebSocketFrame f) r = JSON.fromJson(f.text(), Wire.Request.class);
+      else if (msg instanceof ByteBuf b) r = Wire.decode(b);
+      else {
+        ctx.close();
+        return;
+      }
+      switch (r.op()) {
+        case "ping" -> p.send("pong", true);
+        case "input" -> {
+          if (!p.playing || r.seq() <= last) return;
+          last = r.seq();
+          // 移动取最新方向。保留两个 Tick 之间短按的开火和换弹边沿。
+          p.pending.updateAndGet(
+              prev ->
+                  new Battle.Input(
+                      r.seq(),
+                      r.dx(),
+                      r.dy(),
+                      r.angle(),
+                      r.fire() || prev != null && prev.fire(),
+                      r.reload() || prev != null && prev.reload()));
+        }
+        case "login", "register" -> {
+          if (now < nextControl) {
+            p.send("error", "请稍后再试");
+            return;
+          }
+          nextControl = now + 1_000_000_000L;
+          arena.auth(p, r.name().toLowerCase(Locale.ROOT), r.password(), r.op().equals("register"));
+        }
+        case "stats", "match", "cancel" -> {
+          if (p.name != null) arena.command(p, r.op());
+        }
+        default -> ctx.close();
+      }
+    }
+
+    public void userEventTriggered(ChannelHandlerContext c, Object event) {
+      if (event instanceof IdleStateEvent) c.close();
+      else c.fireUserEventTriggered(event);
+    }
+
+    public void channelInactive(ChannelHandlerContext c) {
+      arena.disconnect(p);
+    }
+
+    public void exceptionCaught(ChannelHandlerContext c, Throwable cause) {
+      c.close();
+    }
+  }
+
+  public void close() {
+    all.close().awaitUninterruptibly();
+    boss.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly();
+    workers.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly();
+  }
+}
