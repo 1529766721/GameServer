@@ -34,7 +34,7 @@ sequenceDiagram
     B-->>C: start 和 frame
     C->>N: input
     N->>B: 向该房间的 RoomInputs 投递消息
-    B->>B: 每帧按入队顺序处理输入，再推进一次战斗
+    B->>B: 每帧按玩家合并输入，再推进一次战斗
     B-->>C: delta 或 frame
     B->>L: 对局结束，移除路由
     L-->>C: end
@@ -52,17 +52,17 @@ sequenceDiagram
 5. `Room.step`。观察线程名 battle-0 或 battle-1。每个分片可以持有多个房间，同一分片的房间依次执行。一个慢房间会影响同分片的其他房间。
 6. `Battle.advance` 和 `Battle.hit`。网络线程不直接扣血。调试时看 Player 中的 hp、cooldown、ammo 如何变化，最后在 Room.broadcast 比较快照。
 
-## 从 Channel 到房间消息队列
+## 从 Channel 到玩家输入缓冲区
 
-每条连接有自己的 Channel 和 Pipeline。Worker EventLoop 可以负责多条连接。InputHandler 校验输入序号，读取 Peer.inputs，使用 offer 向当前房间共享的 ArrayBlockingQueue 投递一条消息。多个网络线程生产，固定的分片线程消费。登录、匹配和结算仍走各自的执行器。
+InputHandler 校验递增序号，再通过 Peer.inputs 投递。房间线程在 attach 时为每个玩家创建独立的 Slot。网络线程和房间线程在同一个 Slot 上同步，锁内只更新或取出输入，锁外调用 Battle.accept。每名玩家的本帧输入以取出时刻为界，随后到达的输入留到下一帧。
 
-每个房间最多缓存 256 条输入。满队列时拒绝新输入，/metrics 的 droppedInputs 加一，EventLoop 不等待腾出容量。这个策略可能丢失短按操作。每帧开始时 RoomInputs.drain 取队列长度与 64 的较小值作为本次预算，余下消息下帧处理，避免持续入队拖住同分片其他房间。容量和预算是初始参数，需结合压测调整。
+每人最多保留 10 条，10 名真人每帧最多读取 100 条，不能借用别人的额度。第 11 条覆盖最旧状态，并把被覆盖的开火、换弹标记保留到本次消费。/metrics 的 droppedInputs 统计被覆盖的状态和投递时拒绝的过期输入。100 是逻辑线程读取上限，网络层仍需处理到达的消息，原有连接限流独立生效。
 
-房间按 FIFO 顺序取消息，检查账号当前绑定的 Peer 与消息来源是否为同一个对象，跳过已移除或已被接管的连接。每条有效输入交给 Battle.accept，随后只调用一次 Battle.step。同帧移动取最后方向，开火和换弹各保留一次触发。逐条接收输入不会让角色一帧移动多次，也不保证每次点击都发射一颗子弹。
+移动、瞄准和序号取最新值，开火和换弹各合并为一次请求。每名有输入的玩家每帧只调用一次 Battle.accept，随后全房调用一次 Battle.step。举例来说，首名玩家发 50 条，其余九人各发 10 条，首名覆盖 40 条旧状态，所有玩家的最新输入都能在本帧生效。10 是可调整的容量，尚未经过性能调优。
 
 ## 重连时谁还能改数据
 
-online、waiting、routes 仅由 lobby 修改。Peer 保存连接和当前房间的队列引用，Room.peers 和 Battle 玩家状态由房间线程管理。登录同一账号时，大厅替换旧 Peer 并通知旧客户端断开。迟到的关闭事件用 remove(name, oldPeer) 条件删除，因此不会误删新连接。对应房间执行 join 时重置旧的输入和确认序号，但保留原位置、生命和战绩，再发一份完整快照。
+online、waiting、routes 仅由 lobby 修改。Peer 保存连接和当前房间的输入缓冲区引用，Room.peers 和 Battle 玩家状态由房间线程管理。登录同一账号时，大厅替换旧 Peer 并通知旧客户端断开。迟到的关闭事件用 remove(name, oldPeer) 条件删除，因此不会误删新连接。对应房间执行 join 时替换该玩家的 Slot，重置旧的输入和确认序号，但保留原位置、生命和战绩，再发一份完整快照。
 
 练习时把断点放在 disconnect，同时用第二个窗口登录同一账号。观察 oldPeer 与当前 online 记录的对象身份。再比较“断网后登录”和“结束后登录”两条路径，前者仍能命中 routes，后者进入大厅。
 

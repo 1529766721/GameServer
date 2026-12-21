@@ -100,7 +100,7 @@ final class Arena implements AutoCloseable {
   }
 
   void enqueue(RoomInputs<Peer> inputs, Peer p, Battle.Input input) {
-    if (!inputs.offer(p.name, p, input)) droppedInputs.increment();
+    droppedInputs.add(inputs.offer(p.name, p, input));
   }
 
   void auth(Peer p, String name, String password, boolean create) {
@@ -156,7 +156,10 @@ final class Arena implements AutoCloseable {
           if (room != null)
             room.shard.loop.execute(
                 () -> {
-                  if (room.peers.remove(p.name, p)) room.game.reset(p.name);
+                  if (room.peers.remove(p.name, p)) {
+                    room.inputs.detach(p.name, p);
+                    room.game.reset(p.name);
+                  }
                 });
         });
   }
@@ -284,6 +287,7 @@ final class Arena implements AutoCloseable {
     void attach(Peer p) {
       game.reset(p.name);
       peers.put(p.name, p);
+      inputs.attach(p.name, p);
       p.inputs = inputs;
       p.send(
           "start",
@@ -302,7 +306,7 @@ final class Arena implements AutoCloseable {
     }
 
     void step() {
-      inputs.drain(peers, game);
+      inputs.drain(game);
       game.step();
       if (game.over() || previous == null || game.frameTick() % 2 == 0) broadcast();
     }
