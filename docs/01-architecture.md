@@ -48,8 +48,8 @@ sequenceDiagram
 1. `Network.InputHandler.channelRead0`。一个连接有独立 Pipeline。EventLoop 可以照看多个连接。这里收到的 TCP 缓冲区由 SimpleChannelInboundHandler 自动释放，跨线程传递玩家名、连接身份和不可变的 Battle.Input，不传 ByteBuf。
 2. `Arena.auth`。密码校验交给固定四个工作线程，等待队列容量 256。耗时工作结束后回到 lobby，才写 online。数据库繁忙时拒绝新任务并提示用户。
 3. `Arena.command`。waiting 是 LinkedHashMap，重复点击匹配使用 putIfAbsent，不会把排队时间刷新。取消与成局谁先生效由大厅的执行顺序决定。
-4. `Arena.match`。大厅按轮询选一个 Shard，先登记 routes，再把房间交给对应的单线程调度器。双方按照进入顺序交替分队，当前没有按段位排序。
-5. `Room.step`。观察线程名 battle-0 或 battle-1。每个分片可以持有多个房间，同一分片的房间依次执行。一个慢房间会影响同分片的其他房间。
+4. `Arena.match`。大厅按近期耗时选择 Shard，先登记 routes，再把房间交给对应的单线程调度器。双方按照进入顺序交替分队，当前没有按段位排序。
+5. `Room.step`。观察线程名 battle-0、battle-1 等。每个分片可以持有多个房间，同一分片的房间依次执行。一个慢房间会影响同分片的其他房间。
 6. `Battle.advance` 和 `Battle.hit`。网络线程不直接扣血。调试时看 Player 中的 hp、cooldown、ammo 如何变化，最后在 Room.broadcast 比较快照。
 
 ## 从 Channel 到玩家输入缓冲区
@@ -69,3 +69,11 @@ online、waiting、routes 仅由 lobby 修改。Peer 保存连接和当前房间
 ## 从单机向多进程扩展
 
 当前 routes 的值是本 JVM 中的 Room，不能传给另一台机器。若拆分网关与战斗进程，可将 playerId、房间号、战斗节点和会话代次组成外部路由。网关持有 Channel，战斗服持有权威状态。跨机重连还要解决路由失效和旧节点继续写入的问题。这里只讨论扩展思路，仓库没有实现跨节点迁移。
+
+## 分片负载与匹配排队
+
+每个 Shard 每完成 30 个活跃 Tick 发布一次平均耗时与 33.33 ms 帧预算的比值，空闲时清零。指标 shardLoads 按分片编号排列，1 表示用完预算。耗时包含该分片所有房间的推进和广播，不包含等待调度的时间。窗口不重叠，过载时 30 帧可能超过一秒。
+
+大厅分配新房间时优先选择负载最低者，同负载按已分配房间数选择，包含尚未执行 attach 的房间。最低负载达到 0.8 时才检查系统 CPU。CPU 低于 90% 且未到 MAX_SHARDS 时新增一个分片承接新房间。CPU 达到 90% 时暂缓开局。达到分片上限或读不到 CPU 时，最低负载小于 1 仍可开局，否则保留队列，约 100 ms 后重试。等待中的玩家仍能取消。
+
+已有房间保持原分片直至结束，扩容无法立即消除旧分片的慢帧。新增分片保留到停服。阈值是调度参数，实际容量需要压测。

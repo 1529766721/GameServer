@@ -6,6 +6,10 @@ Java 21 与 Netty 实现的 5V5 俯视角实时射击游戏。浏览器直接游
 
 每名玩家独立保留最近 10 条输入，满员 5v5 房间每帧最多读取 100 条。分片线程按玩家合并输入，移动和瞄准取最新值，开火和换弹各保留一次触发。超额输入覆盖自己的旧状态，不占其他玩家的名额。详见 [架构与线程](docs/01-architecture.md)。
 
+## 房间调度
+
+大厅优先选择最近 30 个活跃 Tick 平均耗时最低的分片。所有分片都用到至少 80% 帧预算、系统 CPU 使用率低于 90% 且未达上限时，按需增加一个分片承接新房间。已有房间不迁移。过载时匹配可能超过 MATCH_WAIT_MS，详见[调度规则](docs/01-architecture.md)。
+
 ## 第一次上手
 
 本压缩包提供源码，未附带预构建的 JAR。从源码构建使用 JDK 21 和 Maven 3.9，在有根 pom.xml 的目录执行。
@@ -31,8 +35,9 @@ IDEA 中打开根 pom.xml，Project SDK 与 Maven Runner 都选 JDK 21。导入�
 | BIND | 127.0.0.1 | 两个监听端口共用，仅本机 |
 | WEB_PORT / TCP_PORT | 8080 / 9090 | HTTP 与 WebSocket / 二进制 TCP |
 | GAME_SECONDS | 300 | 1 至 3600 秒，初学建议设 25 |
-| MATCH_WAIT_MS | 6000 | 队首等待上限，约每 100ms 检查一次 |
-| SHARDS | 2 | 房间逻辑线程数，正整数 |
+| MATCH_WAIT_MS | 6000 | 队首触发机器人补位的等待时间，约每 100ms 检查一次 |
+| SHARDS | 2 | 初始战斗分片数，正整数 |
+| MAX_SHARDS | max(4, SHARDS) | 分片上限，设为 SHARDS 可关闭扩容 |
 | DB_URL | jdbc:h2:./data/arena;MODE=MySQL | JDBC 地址 |
 | DB_USER / DB_PASSWORD | sa / 空 | 默认仅嵌入式 H2 使用 |
 | REDIS_HOST | 空 | 留空直接查 SQL，设置后使用 6379 端口缓存前十名 |

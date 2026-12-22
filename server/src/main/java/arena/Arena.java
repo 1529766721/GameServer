@@ -6,6 +6,7 @@ import static java.util.concurrent.TimeUnit.*;
 import com.google.gson.Gson;
 import io.netty.channel.Channel;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
+import java.lang.management.ManagementFactory;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
@@ -54,7 +55,9 @@ final class Arena implements AutoCloseable {
   private final Map<String, Peer> online = new HashMap<>();
   private final Map<String, Room> routes = new HashMap<>();
   private final LinkedHashMap<String, Long> waiting = new LinkedHashMap<>();
-  private final Shard[] shards = new Shard[Integer.parseInt(env("SHARDS", "2"))];
+  private final List<Shard> shards = new CopyOnWriteArrayList<>();
+  private final int maxShards;
+  private boolean closing;
   private final int seconds;
   private final long waitMs;
   private final LongAdder frames = new LongAdder(),
@@ -62,7 +65,6 @@ final class Arena implements AutoCloseable {
       droppedInputs = new LongAdder(),
       failed = new LongAdder();
   private final AtomicLong maxMicros = new AtomicLong();
-  private int cursor;
   volatile int users, rooms;
 
   Arena(Store store) {
@@ -76,8 +78,11 @@ final class Arena implements AutoCloseable {
     this.seconds = seconds;
     this.waitMs = waitMs;
     this.store = store;
-    if (shards.length < 1 || seconds < 1 || seconds > 3600) throw new IllegalArgumentException();
-    Arrays.setAll(shards, Shard::new);
+    int initial = Integer.parseInt(env("SHARDS", "2"));
+    maxShards = Integer.parseInt(env("MAX_SHARDS", Integer.toString(Math.max(initial, 4))));
+    if (initial < 1 || maxShards < initial || seconds < 1 || seconds > 3600)
+      throw new IllegalArgumentException();
+    for (int i = 0; i < initial; i++) shards.add(new Shard(i));
     lobby.scheduleAtFixedRate(this::match, 100, 100, MILLISECONDS);
   }
 
@@ -87,6 +92,8 @@ final class Arena implements AutoCloseable {
         users,
         "rooms",
         rooms,
+        "shardLoads",
+        shards.stream().map(s -> s.load.ratio()).toList(),
         "roomTicks",
         frames.sum(),
         "slowShards",
@@ -204,16 +211,26 @@ final class Arena implements AutoCloseable {
         });
   }
 
+  private static double cpuLoad() {
+    var bean = ManagementFactory.getOperatingSystemMXBean();
+    return bean instanceof com.sun.management.OperatingSystemMXBean os ? os.getCpuLoad() : -1;
+  }
+
   // 大厅串行拥有等待队列和路由。人数不足时以机器人填满空位。
-  private void match() {
+  private synchronized void match() {
+    if (closing) return;
     if (waiting.isEmpty()) return;
     if (waiting.size() < 10
         && NANOSECONDS.toMillis(System.nanoTime() - waiting.firstEntry().getValue()) < waitMs)
       return;
+    int index = ShardLoad.select(shards.stream().map(s -> s.load).toList(), maxShards, Arena::cpuLoad);
+    if (index < 0) return; // 先确认容量，避免把玩家提前移出等待队列
+    if (index == shards.size()) shards.add(new Shard(index));
+    Shard shard = shards.get(index);
+    shard.load.rooms++;
     List<Peer> peers = new ArrayList<>();
     while (!waiting.isEmpty() && peers.size() < 10)
       peers.add(online.get(waiting.pollFirstEntry().getKey()));
-    Shard shard = shards[Math.floorMod(cursor++, shards.length)];
     Room r = new Room(shard, peers);
     for (Peer p : peers) routes.put(p.name, r);
     rooms++;
@@ -226,6 +243,7 @@ final class Arena implements AutoCloseable {
   }
 
   private final class Shard {
+    final ShardLoad load = new ShardLoad();
     final ScheduledExecutorService loop;
     final List<Room> active = new ArrayList<>();
 
@@ -235,7 +253,10 @@ final class Arena implements AutoCloseable {
               Thread.ofPlatform().name("battle-" + i).factory());
       loop.scheduleAtFixedRate(
           () -> {
-            if (active.isEmpty()) return;
+            if (active.isEmpty()) {
+              load.idle();
+              return;
+            }
             long start = System.nanoTime();
             for (var it = active.iterator(); it.hasNext(); ) {
               Room r = it.next();
@@ -253,11 +274,12 @@ final class Arena implements AutoCloseable {
               }
             }
             long ns = System.nanoTime() - start;
+            load.record(ns);
             maxMicros.accumulateAndGet(ns / 1000, Math::max);
-            if (ns > 1_000_000_000L / Battle.HZ) slow.increment();
+            if (ns > ShardLoad.PERIOD) slow.increment();
           },
           0,
-          1_000_000_000L / Battle.HZ,
+          ShardLoad.PERIOD,
           NANOSECONDS);
     }
   }
@@ -349,6 +371,7 @@ final class Arena implements AutoCloseable {
     // 返回大厅后再进行异步事务。不可将可变 Battle 交给 JDBC 线程。
     lobby.execute(
         () -> {
+          room.shard.load.rooms--;
           rooms--;
           for (String n : room.humans) {
             routes.remove(n, room);
@@ -380,7 +403,8 @@ final class Arena implements AutoCloseable {
         });
   }
 
-  public void close() {
+  public synchronized void close() {
+    closing = true;
     for (Shard shard : shards) shard.loop.shutdownNow();
     io.shutdownNow();
     lobby.shutdownNow();
