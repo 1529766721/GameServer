@@ -2,7 +2,7 @@
 const $ = id => document.getElementById(id);
 const canvas=$('map'), ctx=canvas.getContext('2d'), keys=new Set();
 const colors=['#66f4d2','#ff8963'];
-let socket, credentials, me, current, before, stamp=0, seq=0, active=false, retry=true;
+let retryDelay=1000, matchId, socket, credentials, me, current, before, stamp=0, seq=0, active=false, retry=true;
 let mouse={x:600,y:360}, held=false, reload=false, tap=false;
 let walls=[[225,125,55,150],[225,445,55,150],[920,125,55,150],[920,445,55,150],
  [440,190,130,42],[630,488,130,42],[555,314,90,92],[535,55,130,32],[535,633,130,32]]
@@ -19,7 +19,10 @@ function connect(){
   ws.onclose=()=>{
     active=false; resetKeys();
     $('status').textContent=retry?'○ 重新连接中':'○ 会话已结束';
-    if(retry)setTimeout(connect,1500);
+    if(retry){
+      setTimeout(connect,retryDelay*(0.5+Math.random()*0.5));
+      retryDelay=Math.min(30000,retryDelay*2);
+    }
   };
   ws.onmessage=e=>{
     const {type,data:d}=JSON.parse(e.data);
@@ -32,14 +35,14 @@ function connect(){
         retry=false;credentials=null;panel('已在其他窗口登录','刷新页面重新连接');
         $('match').hidden=true;$('stats').hidden=true;break;
       case 'welcome':
-        me=d.name;$('password').value='';
+        retryDelay=1000;me=d.name;$('password').value='';
         panel('准备就绪',me+'　/　匹配后由机器人补位');break;
       case 'waiting':
         $('title').textContent='正在匹配';$('hint').textContent='已进入队列 · 等待玩家加入';
         $('match').hidden=true;$('cancel').hidden=false;break;
       case 'lobby':panel('准备就绪',me+'　/　训练港');break;
       case 'start':
-        walls=d.walls;paintFloor();current=before=null;active=true;
+        matchId=d.id;walls=d.walls;paintFloor();current=before=null;active=true;
         $('panel').hidden=true;$('hud').hidden=$('life').hidden=false;
         $('board').close();$('status').textContent='● 房间 '+d.id.slice(0,8);
         break;
@@ -62,7 +65,7 @@ function connect(){
           row?row.kills+' 击杀　'+row.deaths+' 阵亡　+'+row.points+' 积分 · 结算中':'请重新匹配');
         break;
       }
-      case 'saved':if(!active)$('hint').textContent=$('hint').textContent.replace('结算中','已入账');break;
+      case "saved":if(!active&&d===matchId)$('hint').textContent=$('hint').textContent.replace('结算中','已入账');break;
       case 'stats':
         if(active)break;
         $('ranks').textContent=d.leaders.map((r,i)=>(i+1)+'. '+r.name.padEnd(17)+r.points).join('\n')||'等待首场结算';

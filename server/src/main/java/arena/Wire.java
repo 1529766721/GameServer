@@ -81,8 +81,18 @@ final class Wire {
     return new Request(op, name, pw, seq, dx, dy, a, fire, reload);
   }
 
+  static ByteBuf request(Channel channel, Request r) throws IOException {
+    byte[] data = body(r);
+    return channel.alloc().buffer(HEADER + data.length)
+        .writeShort(MAGIC).writeByte(1).writeByte(0).writeInt(type(r.op()))
+        .writeInt(r.seq()).writeInt(data.length).writeBytes(data);
+  }
+
   static ByteBuf encode(Channel channel, String json) {
-    byte[] data = json.getBytes(UTF_8);
+    return encode(channel, json.getBytes(UTF_8));
+  }
+
+  static ByteBuf encode(Channel channel, byte[] data) {
     return channel
         .alloc()
         .buffer(HEADER + data.length)

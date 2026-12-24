@@ -9,7 +9,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
 
-/** 每个玩家独立收包和定时发包，限定只连接本机。 */
+/** 每个玩家独立收包和定时发包，默认只连接本机，集群任务仅使用专用测试命名空间的服务。 */
 public final class Robot {
   static void send(DataOutputStream out, Wire.Request r) throws IOException {
     var body = Wire.body(r);
@@ -71,7 +71,23 @@ public final class Robot {
     }
   }
 
+  private final long scheduled = Long.parseLong(Application.env("BENCH_START", "0"));
   private final String run = UUID.randomUUID().toString().substring(0, 8);
+  // 本地集群压测可按完整十人组均匀落区，避免机器人补位改变负载。
+  private final String endpoints = Application.env("ROBOT_ZONES", "");
+  private final Gateway routes = endpoints.isEmpty() ? null : new Gateway(endpoints, 1);
+  private int serial;
+
+  private String account(int id) {
+    if (routes == null) return "sim" + run + id;
+    int target = id / 10 % endpoints.split(",").length;
+    String account;
+    do {
+      account = "sim" + run + Integer.toString(serial++, 36);
+    } while (routes.zone(account) != target);
+    return account;
+  }
+
   private final Set<Socket> sockets = ConcurrentHashMap.newKeySet();
   private final AtomicInteger active = new AtomicInteger(), errors = new AtomicInteger();
   private final Semaphore admissions = new Semaphore(20);
@@ -82,18 +98,21 @@ public final class Robot {
     if (!stopping && errors.incrementAndGet() <= 3) System.err.println(e);
   }
 
-  private void play(int id) {
+  private void play(int id, String account) {
     boolean admitted = false, started = false;
     Socket s = new Socket();
     sockets.add(s);
     try (s) {
       if (stopping) return;
-      s.connect(new InetSocketAddress("127.0.0.1", Integer.parseInt(Application.env("TCP_PORT", "9090"))), 5000);
+      var target = scheduled == 0
+          ? new InetSocketAddress("127.0.0.1", Integer.parseInt(Application.env("TCP_PORT", "9090")))
+          : new InetSocketAddress("arena-edge.arena-bench.svc", 9090);
+      s.connect(target, 5000);
       s.setSoTimeout(30000);
       s.setTcpNoDelay(true);
       var out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()));
       var in = new DataInputStream(new BufferedInputStream(s.getInputStream()));
-      send(out, new Wire.Request("register", "sim" + run + id, UUID.randomUUID().toString(),
+      send(out, new Wire.Request("register", account, UUID.randomUUID().toString(),
           0, 0, 0, 0, false, false));
       long last = Long.MIN_VALUE;
       while (!stopping) {
@@ -162,6 +181,11 @@ public final class Robot {
   }
 
   private boolean run(int[] levels, int seconds, int warmup) throws Exception {
+    if (scheduled != 0 && (!"arena-bench".equals(Application.env("BENCH_NAMESPACE", ""))
+        || System.getenv("KUBERNETES_SERVICE_HOST") == null || levels.length != 1
+        || scheduled <= System.currentTimeMillis()/1000 || scheduled > System.currentTimeMillis()/1000 + 1800))
+      throw new IllegalArgumentException("集群压测需要 arena-bench 命名空间及统一的未来采样时间");
+    boolean quality = true;
     try (var exec = Executors.newVirtualThreadPerTaskExecutor()) {
       try {
         int launched = 0;
@@ -169,7 +193,9 @@ public final class Robot {
           while (launched < n && errors.get() == 0) {
             if (!admissions.tryAcquire(35, TimeUnit.SECONDS)) throw new IOException("认证超时");
             int id = launched++;
-            exec.execute(() -> play(id));
+            String name = account(id);
+            exec.execute(() -> play(id, name));
+            if (scheduled != 0) Thread.sleep(100);
           }
           long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(40);
           while (active.get() < n && errors.get() == 0 && System.nanoTime() < deadline)
@@ -180,6 +206,13 @@ public final class Robot {
           }
           Thread.sleep(warmup * 1000L);
           if (active.get() != n || errors.get() != 0) return false;
+          if (scheduled != 0) {
+            long delay = scheduled * 1000 - System.currentTimeMillis();
+            if (delay < 0) throw new IOException("错过集群采样时间");
+            Thread.sleep(delay);
+            if (System.currentTimeMillis() - scheduled * 1000 > 250 || errors.get() != 0)
+              throw new IOException("集群时钟偏差或连接异常");
+          }
           System.out.println("begin=" + n);
           Window w = new Window(n, seconds);
           window = w;
@@ -196,8 +229,11 @@ public final class Robot {
           if ("1".equals(System.getenv("ROBOT_METRICS_ACK")) && System.in.read() != '+')
             throw new IOException("未收到指标采集确认");
           if (!complete || w.minFrames() == 0) return false;
+          if (scheduled != 0)
+            quality &= w.inputs.sum() >= 29.5 * playerSeconds && w.minFrames() >= 14.5 * seconds
+                && w.percentile(99) > 0 && w.percentile(99) <= 100;
         }
-        return true;
+        return quality;
       } finally {
         stopping = true;
         for (Socket s : sockets) {

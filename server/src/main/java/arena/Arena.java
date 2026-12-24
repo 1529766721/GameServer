@@ -5,6 +5,8 @@ import static java.util.concurrent.TimeUnit.*;
 
 import com.google.gson.Gson;
 import io.netty.channel.Channel;
+import io.netty.buffer.Unpooled;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
 import java.util.*;
 import java.util.concurrent.*;
@@ -31,13 +33,15 @@ final class Arena implements AutoCloseable {
       raw(packet(type, data));
     }
 
-    void raw(String json) {
+    void raw(String json) { raw(json.getBytes(UTF_8)); }
+
+    void raw(byte[] json) {
       if (!channel.isActive()) return;
       if (!channel.isWritable()) {
         channel.close();
         return;
       }
-      channel.writeAndFlush(web ? new TextWebSocketFrame(json) : Wire.encode(channel, json));
+      channel.writeAndFlush(web ? new TextWebSocketFrame(Unpooled.wrappedBuffer(json)) : Wire.encode(channel, json));
     }
   }
 
@@ -50,7 +54,9 @@ final class Arena implements AutoCloseable {
       Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().name("lobby").factory());
   private final ThreadPoolExecutor io =
       new ThreadPoolExecutor(4, 4, 0, SECONDS, new ArrayBlockingQueue<>(256));
-  private final ExecutorService writer = Executors.newSingleThreadExecutor();
+  private final String zone = env("ZONE_ID", "local");
+  private final ScheduledExecutorService writer = Executors.newSingleThreadScheduledExecutor();
+  private final AtomicInteger outstanding = new AtomicInteger();
   private final Map<String, Peer> online = new HashMap<>();
   private final Map<String, Room> routes = new HashMap<>();
   private final LinkedHashMap<String, Long> waiting = new LinkedHashMap<>();
@@ -62,7 +68,18 @@ final class Arena implements AutoCloseable {
       droppedInputs = new LongAdder(),
       failed = new LongAdder();
   private final AtomicLong maxMicros = new AtomicLong();
+  private final int maxRooms = positive("MAX_ROOMS", 10000);
+  private final int maxOnline = positive("MAX_ONLINE", 100000);
+  private final int batch = positive("MATCH_BATCH", 32);
+  private final LongAdder rounds = new LongAdder(), sentBytes = new LongAdder();
+  private volatile int queued;
   private int cursor;
+
+  private static int positive(String key, int fallback) {
+    int v = Integer.parseInt(env(key, Integer.toString(fallback)));
+    if (v <= 0) throw new IllegalArgumentException(key);
+    return v;
+  }
   volatile int users, rooms;
 
   Arena(Store store) {
@@ -78,25 +95,23 @@ final class Arena implements AutoCloseable {
     this.store = store;
     if (shards.length < 1 || seconds < 1 || seconds > 3600) throw new IllegalArgumentException();
     Arrays.setAll(shards, Shard::new);
+    writer.scheduleWithFixedDelay(this::recover, 0, 15, SECONDS);
     lobby.scheduleAtFixedRate(this::match, 100, 100, MILLISECONDS);
   }
 
   Map<String, Object> metrics() {
-    return Map.of(
-        "online",
-        users,
-        "rooms",
-        rooms,
-        "roomTicks",
-        frames.sum(),
-        "slowShards",
-        slow.sum(),
-        "maxShardMicros",
-        maxMicros.get(),
-        "droppedInputs",
-        droppedInputs.sum(),
-        "failedSettlements",
-        failed.sum());
+    return Map.ofEntries(
+        Map.entry("online", users),
+        Map.entry("rooms", rooms),
+        Map.entry("waiting", queued),
+        Map.entry("settling", outstanding.get()),
+        Map.entry("shardRounds", rounds.sum()),
+        Map.entry("snapshotPayloadBytes", sentBytes.sum()),
+        Map.entry("roomTicks", frames.sum()),
+        Map.entry("slowShards", slow.sum()),
+        Map.entry("maxShardMicros", maxMicros.get()),
+        Map.entry("droppedInputs", droppedInputs.sum()),
+        Map.entry("failedSettlements", failed.sum()));
   }
 
   void enqueue(RoomInputs<Peer> inputs, Peer p, Battle.Input input) {
@@ -122,6 +137,11 @@ final class Arena implements AutoCloseable {
                   if (!ok) {
                     p.working = false;
                     p.send("error", "账号或密码错误，或该账号已注册");
+                    return;
+                  }
+                  if (online.size() >= maxOnline && !online.containsKey(name) && !routes.containsKey(name)) {
+                    p.working = false;
+                    p.send("error", "区服人数已满");
                     return;
                   }
                   p.name = name;
@@ -206,14 +226,30 @@ final class Arena implements AutoCloseable {
 
   // 大厅串行拥有等待队列和路由。人数不足时以机器人填满空位。
   private void match() {
-    if (waiting.isEmpty()) return;
-    if (waiting.size() < 10
-        && NANOSECONDS.toMillis(System.nanoTime() - waiting.firstEntry().getValue()) < waitMs)
-      return;
+    if (outstanding.get() >= 256) return;
+    for (int i = 0; i < batch && rooms < maxRooms && !waiting.isEmpty(); i++) {
+      if (waiting.size() < 10
+          && NANOSECONDS.toMillis(System.nanoTime() - waiting.firstEntry().getValue()) < waitMs)
+        break;
+      startRoom();
+    }
+    queued = waiting.size();
+  }
+
+  // assigned 只在大厅线程读写，包含已经分派但尚未进入分片 active 的房间。
+  private Shard selectShard() {
+    Shard best = shards[Math.floorMod(cursor++, shards.length)];
+    for (Shard candidate : shards)
+      if (candidate.assigned < best.assigned) best = candidate;
+    best.assigned++;
+    return best;
+  }
+
+  private void startRoom() {
     List<Peer> peers = new ArrayList<>();
     while (!waiting.isEmpty() && peers.size() < 10)
       peers.add(online.get(waiting.pollFirstEntry().getKey()));
-    Shard shard = shards[Math.floorMod(cursor++, shards.length)];
+    Shard shard = selectShard();
     Room r = new Room(shard, peers);
     for (Peer p : peers) routes.put(p.name, r);
     rooms++;
@@ -227,6 +263,7 @@ final class Arena implements AutoCloseable {
 
   private final class Shard {
     final ScheduledExecutorService loop;
+    int assigned;
     final List<Room> active = new ArrayList<>();
 
     Shard(int i) {
@@ -236,6 +273,7 @@ final class Arena implements AutoCloseable {
       loop.scheduleAtFixedRate(
           () -> {
             if (active.isEmpty()) return;
+            rounds.increment();
             long start = System.nanoTime();
             for (var it = active.iterator(); it.hasNext(); ) {
               Room r = it.next();
@@ -340,7 +378,10 @@ final class Arena implements AutoCloseable {
                     "shots",
                     now.shots()));
       }
-      for (Peer p : peers.values()) p.raw(message);
+      // 只编码一次，所有接收方共享不可变负载，帧头和读写索引独立。
+      byte[] payload = message.getBytes(UTF_8);
+      sentBytes.add((long) payload.length * peers.size());
+      for (Peer p : peers.values()) p.raw(payload);
       previous = now;
     }
   }
@@ -350,6 +391,7 @@ final class Arena implements AutoCloseable {
     lobby.execute(
         () -> {
           rooms--;
+          room.shard.assigned--;
           for (String n : room.humans) {
             routes.remove(n, room);
             Peer p = online.get(n);
@@ -358,26 +400,50 @@ final class Arena implements AutoCloseable {
               p.send("end", rows);
             }
           }
-          if (!rows.isEmpty())
-            writer.execute(
-                () -> {
-                  for (int i = 0; i < 3; i++)
-                    try {
-                      store.settle(rows);
-                      lobby.execute(
-                          () ->
-                              room.humans.forEach(
-                                  n -> {
-                                    Peer p = online.get(n);
-                                    if (p != null) p.send("saved", room.game.id);
-                                  }));
-                      return;
-                    } catch (Exception e) {
-                      System.err.println("结算失败 " + room.game.id + " " + e.getMessage());
-                    }
-                  failed.increment();
-                });
+          if (!rows.isEmpty()) {
+            outstanding.incrementAndGet();
+            writer.execute(() -> {
+              try {
+                for (int attempt = 0; attempt < 3; attempt++) {
+                  try {
+                    store.stage(zone, rows);
+                    credit(rows);
+                    return;
+                  } catch (Exception e) {
+                    System.err.println("结算重试 " + rows.getFirst().match() + " " + e.getClass());
+                  }
+                }
+                failed.increment();
+              } finally {
+                outstanding.decrementAndGet();
+              }
+            });
+          }
         });
+  }
+
+  private void credit(List<Battle.Result> rows) throws java.sql.SQLException {
+    store.complete(zone, rows);
+    if (!lobby.isShutdown())
+      lobby.execute(() -> rows.forEach(row -> {
+        Peer p = online.get(row.name());
+        if (p != null) p.send("saved", row.match());
+      }));
+  }
+
+  private void recover() {
+    try {
+      for (var rows : store.pending(zone)) {
+        try {
+          credit(rows);
+        } catch (Exception e) {
+          failed.increment();
+          System.err.println("待重试的结算 " + rows.getFirst().match());
+        }
+      }
+    } catch (Exception e) {
+      System.err.println("无法读取结算队列 " + e.getClass());
+    }
   }
 
   public void close() {

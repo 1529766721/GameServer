@@ -28,6 +28,13 @@ public class Application {
       Robot.main(Arrays.copyOfRange(args, 1, args.length));
       return;
     }
+    if (args.length > 0 && args[0].equals("gateway")) {
+      var gateway = new Gateway(env("ZONES", ""), Integer.parseInt(env("GATEWAY_LIMIT", "5000")));
+      var net = new Network(null, gateway, env("BIND", "127.0.0.1"),
+          Integer.parseInt(env("WEB_PORT", "8080")), Integer.parseInt(env("TCP_PORT", "9090")));
+      Runtime.getRuntime().addShutdownHook(new Thread(net::close));
+      return;
+    }
     SpringApplication app = new SpringApplication(Application.class);
     app.setWebApplicationType(WebApplicationType.NONE);
     app.setBannerMode(Banner.Mode.OFF);
@@ -67,9 +74,16 @@ final class Network implements AutoCloseable {
   private final ChannelGroup all = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
   private final Map<String, byte[]> assets = new HashMap<>();
   private final Arena arena;
+  private final Gateway gateway;
   final int webPort, tcpPort;
 
   Network(Arena arena, String bind, int web, int tcp) throws Exception {
+    this(arena, null, bind, web, tcp);
+  }
+
+  Network(Arena arena, Gateway gateway, String bind, int web, int tcp) throws Exception {
+    if ((arena == null) == (gateway == null)) throw new IllegalArgumentException();
+    this.gateway = gateway;
     this.arena = arena;
     try {
       for (String file : List.of("index.html", "game.js", "style.css")) {
@@ -108,7 +122,8 @@ final class Network implements AutoCloseable {
                           new Pages(),
                           new WebSocketServerProtocolHandler("/ws", null, false, 4096));
                     else p.addLast(framer());
-                    p.addLast(new InputHandler(new Arena.Peer(ch, web)));
+                    var peer = new Arena.Peer(ch, web);
+                    p.addLast(gateway == null ? new InputHandler(peer) : gateway.handler(peer));
                   }
                 })
             .bind(bind, port)
@@ -134,7 +149,7 @@ final class Network implements AutoCloseable {
       }
       if (path.equals("/")) path = "/index.html";
       byte[] body =
-          path.equals("/metrics") ? JSON.toJson(arena.metrics()).getBytes(UTF_8) : assets.get(path);
+          path.equals("/metrics") ? JSON.toJson(gateway == null ? arena.metrics() : gateway.metrics()).getBytes(UTF_8) : assets.get(path);
       var result =
           new DefaultFullHttpResponse(
               HttpVersion.HTTP_1_1,

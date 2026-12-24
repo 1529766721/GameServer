@@ -24,7 +24,8 @@ final class Store implements AutoCloseable {
     c.setJdbcUrl(url);
     c.setUsername(user);
     c.setPassword(pass);
-    c.setMaximumPoolSize(6);
+    c.setMaximumPoolSize(Integer.parseInt(Application.env("DB_POOL", "6")));
+    c.setMinimumIdle(1);
     pool = new HikariDataSource(c);
     cache = redis.isBlank() ? null : new JedisPooled(redis, 6379);
     try (Connection db = pool.getConnection();
@@ -36,6 +37,9 @@ final class Store implements AutoCloseable {
           "CREATE TABLE IF NOT EXISTS battles(id BIGINT AUTO_INCREMENT PRIMARY KEY, game_id"
               + " VARCHAR(36), name VARCHAR(20), kills INT, deaths INT, points INT,"
               + " UNIQUE(game_id,name))");
+      s.execute("CREATE TABLE IF NOT EXISTS pending_games("
+          + "zone_id VARCHAR(96) NOT NULL, game_id VARCHAR(36) NOT NULL, payload TEXT NOT NULL,"
+          + " PRIMARY KEY(zone_id,game_id))");
       s.execute("CREATE TABLE IF NOT EXISTS settlements(game_id VARCHAR(36) PRIMARY KEY)");
     }
     refresh();
@@ -70,6 +74,43 @@ final class Store implements AutoCloseable {
       try (var r = s.executeQuery()) {
         return r.next() && MessageDigest.isEqual(hash(secret, r.getBytes(1)), r.getBytes(2));
       }
+    }
+  }
+
+  // 持久化后即使进程退出，使用相同 ZONE_ID 的实例仍可继续入账。
+  void stage(String zone, List<Battle.Result> rows) throws SQLException {
+    try (var db = pool.getConnection();
+         var s = db.prepareStatement("INSERT INTO pending_games(zone_id,game_id,payload) VALUES(?,?,?)")) {
+      s.setString(1, zone);
+      s.setString(2, rows.getFirst().match());
+      s.setString(3, Arena.JSON.toJson(rows));
+      s.executeUpdate();
+    } catch (SQLIntegrityConstraintViolationException duplicate) {
+      // 上一次 INSERT 已提交但返回值可能丢失。
+    }
+  }
+
+  List<List<Battle.Result>> pending(String zone) throws SQLException {
+    var result = new ArrayList<List<Battle.Result>>();
+    try (var db = pool.getConnection();
+         var s = db.prepareStatement("SELECT payload FROM pending_games WHERE zone_id=? LIMIT 128")) {
+      s.setString(1, zone);
+      try (var r = s.executeQuery()) {
+        while (r.next())
+          result.add(List.of(Arena.JSON.fromJson(r.getString(1), Battle.Result[].class)));
+      }
+    }
+    return result;
+  }
+
+  void complete(String zone, List<Battle.Result> rows) throws SQLException {
+    settle(rows);
+    // 提交与清除之间崩溃会重放，settlements 主键保护积分。
+    try (var db = pool.getConnection();
+         var s = db.prepareStatement("DELETE FROM pending_games WHERE zone_id=? AND game_id=?")) {
+      s.setString(1, zone);
+      s.setString(2, rows.getFirst().match());
+      s.executeUpdate();
     }
   }
 
