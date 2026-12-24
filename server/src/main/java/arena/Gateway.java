@@ -8,6 +8,7 @@ import io.netty.channel.*;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.handler.codec.LengthFieldBasedFrameDecoder;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
+import io.netty.handler.codec.http.websocketx.BinaryWebSocketFrame;
 import java.net.InetSocketAddress;
 import java.util.*;
 import java.util.concurrent.atomic.*;
@@ -156,10 +157,11 @@ final class Gateway {
                     protected void channelRead0(ChannelHandlerContext back, ByteBuf b) {
                       if (back.channel() != upstream) return;
                       if (!ctx.channel().isWritable()) { ctx.close(); return; }
-                      if (peer.web)
-                        ctx.writeAndFlush(new TextWebSocketFrame(
-                            b.retainedSlice(b.readerIndex() + Wire.HEADER, b.readableBytes() - Wire.HEADER)));
-                      else ctx.writeAndFlush(b.retain());
+                      if (peer.web) {
+                        var body = b.retainedSlice(b.readerIndex() + Wire.HEADER, b.readableBytes() - Wire.HEADER);
+                        ctx.writeAndFlush(b.getInt(b.readerIndex() + 4) == Snapshot.TYPE
+                            ? new BinaryWebSocketFrame(body) : new TextWebSocketFrame(body));
+                      } else ctx.writeAndFlush(b.retain());
                     }
                     public void channelInactive(ChannelHandlerContext back) {
                       if (back.channel() == upstream && !connecting) ctx.close();

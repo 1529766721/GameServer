@@ -42,9 +42,11 @@ def workload(name, count, image, settings, edge):
     return resource("Deployment" if edge else "StatefulSet", name, spec, "apps/v1")
 
 
-def manifest(image, zones, gateways, bench=False):
+def manifest(image, zones, gateways, bench=False, zone_io=4, edge_io=4):
     if not (1 <= zones <= 1000 and 1 <= gateways <= 500):
         raise ValueError("invalid replica count")
+    if not (1 <= zone_io <= 128 and 1 <= edge_io <= 128):
+        raise ValueError("invalid worker count")
     endpoints = ",".join(f"arena-zone-{i}.arena-zone:9090" for i in range(zones))
     base = dict(BIND="0.0.0.0", JAVA_TOOL_OPTIONS="-Xms512m -Xmx1536m -XX:MaxDirectMemorySize=768m")
     policy = dict(podSelector={"matchLabels": {"app": "arena-zone"}}, policyTypes=["Ingress"],
@@ -54,11 +56,14 @@ def manifest(image, zones, gateways, bench=False):
         resource("NetworkPolicy", "private-zones", policy, "networking.k8s.io/v1"),
         service("arena-zone", True),
         workload("arena-zone", zones, image,
-                 dict(base, SHARDS=2, MAX_ROOMS=40, MAX_ONLINE=350, DB_POOL=4, MATCH_BATCH=16), False),
+                 dict(base, NETTY_WORKERS=zone_io, SHARDS=2, MAX_ROOMS=40, MAX_ONLINE=350, DB_POOL=4, MATCH_BATCH=16), False),
         service("arena-edge"),
         workload("arena-edge", gateways, image,
-                 dict(base, ZONES=endpoints, GATEWAY_LIMIT=2500), True)])
+                 dict(base, NETTY_WORKERS=edge_io, ZONES=endpoints, GATEWAY_LIMIT=2500), True)])
     if bench:
+        policy["ingress"].append({
+            "from": [{"podSelector": {"matchLabels": {"app": "arena-observer"}}}],
+            "ports": [{"protocol": "TCP", "port": 8080}]})
         for resource_item in result["items"]:
             resource_item["metadata"]["namespace"] = "arena-bench"
             if resource_item["kind"] == "StatefulSet":
@@ -76,5 +81,7 @@ if __name__ == "__main__":
     args.add_argument("--zones", type=int, default=2)
     args.add_argument("--gateways", type=int, default=2)
     args.add_argument("--bench", action="store_true")
+    args.add_argument("--zone-io", type=int, default=4)
+    args.add_argument("--edge-io", type=int, default=4)
     opts = args.parse_args()
-    print(json.dumps(manifest(opts.image, opts.zones, opts.gateways, opts.bench), indent=2))
+    print(json.dumps(manifest(opts.image, opts.zones, opts.gateways, opts.bench, opts.zone_io, opts.edge_io), indent=2))

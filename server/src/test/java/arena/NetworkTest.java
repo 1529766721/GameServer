@@ -32,6 +32,7 @@ class NetworkTest {
         }
       }
       assertTrue(start && full && delta && end && saved);
+      assertEquals(0, arena.metrics().get("inBattle"));
       assertEquals(1, db.history("player").size());
     }
   }

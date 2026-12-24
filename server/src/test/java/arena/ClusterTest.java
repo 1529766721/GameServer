@@ -85,6 +85,7 @@ class ClusterTest {
         second.until("frame");
         second.until("delta");
         assertEquals(1, left.rooms + right.rooms);
+        assertEquals(1, (int) left.metrics().get("inBattle") + (int) right.metrics().get("inBattle"));
         assertEquals(1, router.zone("alice") == 0 ? left.users : right.users);
       }
     }

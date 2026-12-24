@@ -20,7 +20,13 @@ final class Wire {
       double dy,
       double angle,
       boolean fire,
-      boolean reload) {}
+      boolean reload,
+      boolean binary) {
+    Request(String op, String name, String password, int seq, double dx, double dy,
+            double angle, boolean fire, boolean reload) {
+      this(op, name, password, seq, dx, dy, angle, fire, reload, false);
+    }
+  }
 
   static byte[] body(Request r) throws IOException {
     var out = new ByteArrayOutputStream();
@@ -35,6 +41,7 @@ final class Wire {
       c.writeBool(7, r.fire);
       c.writeBool(8, r.reload);
     }
+    if (r.binary) c.writeBool(9, true);
     c.flush();
     return out.toByteArray();
   }
@@ -57,10 +64,10 @@ final class Wire {
       throw new IOException();
     int id = b.readInt(), seq = b.readInt(), len = b.readInt();
     if (len != b.readableBytes()) throw new IOException();
-    var c = CodedInputStream.newInstance(ByteBufUtil.getBytes(b));
+    var c = CodedInputStream.newInstance(b.nioBuffer());
     String op = "", name = "", pw = "";
     double dx = 0, dy = 0, a = 0;
-    boolean fire = false, reload = false;
+    boolean fire = false, reload = false, binary = false;
     while (!c.isAtEnd()) {
       int tag = c.readTag();
       switch (tag) {
@@ -72,13 +79,14 @@ final class Wire {
         case 49 -> a = c.readDouble();
         case 56 -> fire = c.readBool();
         case 64 -> reload = c.readBool();
+        case 72 -> binary = c.readBool();
         default -> {
           if (!c.skipField(tag)) throw new IOException();
         }
       }
     }
     if (type(op) != id) throw new IOException();
-    return new Request(op, name, pw, seq, dx, dy, a, fire, reload);
+    return new Request(op, name, pw, seq, dx, dy, a, fire, reload, binary);
   }
 
   static ByteBuf request(Channel channel, Request r) throws IOException {
@@ -93,13 +101,17 @@ final class Wire {
   }
 
   static ByteBuf encode(Channel channel, byte[] data) {
+    return encode(channel, data, 4000);
+  }
+
+  static ByteBuf encode(Channel channel, byte[] data, int type) {
     return channel
         .alloc()
         .buffer(HEADER + data.length)
         .writeShort(MAGIC)
         .writeByte(1)
         .writeByte(1)
-        .writeInt(4000)
+        .writeInt(type)
         .writeInt(0)
         .writeInt(data.length)
         .writeBytes(data);

@@ -26,7 +26,8 @@ def serve(stack, cmd, env, *args):
 
 def sample(nodes):
     rows = [metrics(web) for web, _ in nodes]
-    print("zoneOnline=", [r["online"] for r in rows], flush=True)
+    print("zoneOnline=", [r["online"] for r in rows], "inBattle=",
+          [r["inBattle"] for r in rows], flush=True)
     return {k: sum(r[k] for r in rows) for k in rows[0]}
 
 
@@ -35,6 +36,9 @@ def main():
     parser.add_argument("--zones", type=int, default=2, choices=range(2, 9))
     parser.add_argument("--players", type=int, default=100)
     parser.add_argument("--seconds", type=int, default=30)
+    parser.add_argument("--json", action="store_true", help="legacy JSON comparison")
+    parser.add_argument("--io", type=int, choices=range(1, 9), default=1,
+                        help="Netty I/O threads per gateway and zone")
     args = parser.parse_args()
     if not 10 * args.zones <= args.players <= 1000 or args.players % 10:
         parser.error("require at least one full room per zone, up to 1000 players")
@@ -42,7 +46,7 @@ def main():
         parser.error("seconds must be in 1..1800")
     jar = Path(__file__).resolve().parents[1] / "server/target/server-1.0.jar"
     cmd = ["java", "-XX:ActiveProcessorCount=2", "-Xms128m", "-Xmx1g", "-jar", str(jar)]
-    env = dict(os.environ, BIND="127.0.0.1", DB_URL="jdbc:h2:mem:load;MODE=MySQL",
+    env = dict(os.environ, NETTY_WORKERS=str(args.io), BIND="127.0.0.1", DB_URL="jdbc:h2:mem:load;MODE=MySQL",
                DB_USER="sa", DB_PASSWORD="", REDIS_HOST="", GAME_SECONDS="3600",
                MATCH_WAIT_MS="6000", MAX_ROOMS="100", MAX_ONLINE="1000")
     with ExitStack() as stack:
@@ -51,7 +55,7 @@ def main():
         web, tcp = serve(stack, cmd, dict(env, ZONES=endpoints), "gateway")
         bot = subprocess.Popen(cmd + ["robot", str(args.players), str(args.seconds), "5"],
                                env=dict(env, TCP_PORT=str(tcp), ROBOT_ZONES=endpoints,
-                                        ROBOT_METRICS_ACK="1"),
+                                        ROBOT_METRICS_ACK="1", ROBOT_BINARY=str(not args.json).lower()),
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         stack.callback(stop, bot)
         passed = False
@@ -62,11 +66,18 @@ def main():
             elif line.startswith("target="):
                 after = sample(nodes)
                 edge = metrics(web)
+                payload = after["snapshotPayloadBytes"] - before["snapshotPayloadBytes"]
+                print(f"binary={not args.json} snapshotBytes={payload} "
+                      f"payloadBpsPerPlayer={payload / args.seconds / args.players:.1f}")
                 print("gateway=", edge, flush=True)
                 row = dict(x.split("=", 1) for x in line.split())
                 passed = assess(row, args.seconds, before, after)
-                passed &= (edge["connections"] == args.players and
+                passed &= (before["inBattle"] == after["inBattle"] == args.players
+                           and before["bootMillis"] == after["bootMillis"]
+                           and after["failedSettlements"] == before["failedSettlements"]
+                           and edge["connections"] == args.players and
                            edge["upstreamErrors"] == edge["overload"] == 0)
+                print("combinedChecks=" + ("PASS" if passed else "FAIL"), flush=True)
                 bot.stdin.write("+")
                 bot.stdin.flush()
         return bot.wait() or (0 if passed else 2)

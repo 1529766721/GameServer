@@ -6,8 +6,10 @@ import static java.util.concurrent.TimeUnit.*;
 import com.google.gson.Gson;
 import io.netty.channel.Channel;
 import io.netty.buffer.Unpooled;
+import io.netty.buffer.ByteBuf;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import io.netty.handler.codec.http.websocketx.TextWebSocketFrame;
+import io.netty.handler.codec.http.websocketx.BinaryWebSocketFrame;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
@@ -20,7 +22,7 @@ final class Arena implements AutoCloseable {
     final boolean web;
     volatile RoomInputs<Peer> inputs;
     volatile String name;
-    volatile boolean working;
+    volatile boolean working, binary;
     long deadline;
     int rate;
 
@@ -35,13 +37,18 @@ final class Arena implements AutoCloseable {
 
     void raw(String json) { raw(json.getBytes(UTF_8)); }
 
-    void raw(byte[] json) {
+    void raw(byte[] json) { write(json, false); }
+
+    void write(byte[] data, boolean compact) {
       if (!channel.isActive()) return;
       if (!channel.isWritable()) {
         channel.close();
         return;
       }
-      channel.writeAndFlush(web ? new TextWebSocketFrame(Unpooled.wrappedBuffer(json)) : Wire.encode(channel, json));
+      if (web) {
+        var buffer = Unpooled.wrappedBuffer(data);
+        channel.writeAndFlush(compact ? new BinaryWebSocketFrame(buffer) : new TextWebSocketFrame(buffer));
+      } else channel.writeAndFlush(Wire.encode(channel, data, compact ? Snapshot.TYPE : 4000));
     }
   }
 
@@ -57,6 +64,8 @@ final class Arena implements AutoCloseable {
   private final String zone = env("ZONE_ID", "local");
   private final ScheduledExecutorService writer = Executors.newSingleThreadScheduledExecutor();
   private final AtomicInteger outstanding = new AtomicInteger();
+  private final AtomicInteger inBattle = new AtomicInteger();
+  private final long bootMillis = System.currentTimeMillis();
   private final Map<String, Peer> online = new HashMap<>();
   private final Map<String, Room> routes = new HashMap<>();
   private final LinkedHashMap<String, Long> waiting = new LinkedHashMap<>();
@@ -102,6 +111,8 @@ final class Arena implements AutoCloseable {
   Map<String, Object> metrics() {
     return Map.ofEntries(
         Map.entry("online", users),
+        Map.entry("inBattle", inBattle.get()),
+        Map.entry("bootMillis", bootMillis),
         Map.entry("rooms", rooms),
         Map.entry("waiting", queued),
         Map.entry("settling", outstanding.get()),
@@ -177,6 +188,7 @@ final class Arena implements AutoCloseable {
             room.shard.loop.execute(
                 () -> {
                   if (room.peers.remove(p.name, p)) {
+                    inBattle.decrementAndGet();
                     room.inputs.detach(p.name, p);
                     room.game.reset(p.name);
                   }
@@ -294,7 +306,7 @@ final class Arena implements AutoCloseable {
             maxMicros.accumulateAndGet(ns / 1000, Math::max);
             if (ns > 1_000_000_000L / Battle.HZ) slow.increment();
           },
-          0,
+          i * (1_000_000_000L / Battle.HZ) / shards.length,
           1_000_000_000L / Battle.HZ,
           NANOSECONDS);
     }
@@ -307,6 +319,7 @@ final class Arena implements AutoCloseable {
     final Map<String, Peer> peers = new HashMap<>();
     final List<String> humans;
     Battle.Frame previous;
+    boolean finished;
 
     Room(Shard shard, List<Peer> initial) {
       this.shard = shard;
@@ -317,14 +330,14 @@ final class Arena implements AutoCloseable {
     }
 
     void join(Peer p) {
-      if (game.over()) return;
+      if (finished || game.over()) return;
       attach(p);
       broadcast();
     }
 
     void attach(Peer p) {
       game.reset(p.name);
-      peers.put(p.name, p);
+      if (peers.put(p.name, p) == null) inBattle.incrementAndGet();
       inputs.attach(p.name, p);
       p.inputs = inputs;
       p.send(
@@ -350,7 +363,41 @@ final class Arena implements AutoCloseable {
     }
 
     void broadcast() {
+      if (peers.isEmpty()) return;
       Battle.Frame now = game.frame();
+      byte[] compact = null, json = null;
+      ByteBuf shared = null;
+      long total = 0;
+      try {
+        for (Peer p : peers.values()) {
+          if (!p.binary) {
+            if (json == null) json = legacy(now);
+            p.raw(json);
+            total += json.length;
+            continue;
+          }
+          if (!p.channel.isActive()) continue;
+          if (!p.channel.isWritable()) {
+            p.channel.close();
+            continue;
+          }
+          if (compact == null) compact = Snapshot.encode(now);
+          if (p.web) p.write(compact, true);
+          else {
+            // 同房间共用一份带 TCP 头的不可变数据，每条连接独立推进 readerIndex。
+            if (shared == null) shared = Wire.encode(p.channel, compact, Snapshot.TYPE);
+            p.channel.writeAndFlush(shared.retainedDuplicate());
+          }
+          total += compact.length;
+        }
+      } finally {
+        if (shared != null) shared.release();
+      }
+      sentBytes.add(total);
+      previous = now;
+    }
+
+    byte[] legacy(Battle.Frame now) {
       String message;
       if (previous == null || now.tick() % 30 == 0) message = packet("frame", now);
       else {
@@ -378,15 +425,15 @@ final class Arena implements AutoCloseable {
                     "shots",
                     now.shots()));
       }
-      // 只编码一次，所有接收方共享不可变负载，帧头和读写索引独立。
-      byte[] payload = message.getBytes(UTF_8);
-      sentBytes.add((long) payload.length * peers.size());
-      for (Peer p : peers.values()) p.raw(payload);
-      previous = now;
+      return message.getBytes(UTF_8);
     }
   }
 
   private void finish(Room room, List<Battle.Result> rows) {
+    // 当前仍在房间所属分片。清空后，延迟到达的旧连接断开事件不会重复扣减。
+    room.finished = true;
+    inBattle.addAndGet(-room.peers.size());
+    room.peers.clear();
     // 返回大厅后再进行异步事务。不可将可变 Battle 交给 JDBC 线程。
     lobby.execute(
         () -> {

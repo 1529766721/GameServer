@@ -24,6 +24,10 @@ import org.springframework.context.annotation.*;
 @Configuration(proxyBeanMethods = false)
 public class Application {
   public static void main(String[] args) throws Exception {
+    if (args.length > 0 && args[0].equals("snapshot-bench")) {
+      BattleScale.run(Arrays.copyOfRange(args, 1, args.length), frame -> Snapshot.encode(frame).length);
+      return;
+    }
     if (args.length > 0 && args[0].equals("robot")) {
       Robot.main(Arrays.copyOfRange(args, 1, args.length));
       return;
@@ -70,7 +74,14 @@ public class Application {
 }
 
 final class Network implements AutoCloseable {
-  private final EventLoopGroup boss = new NioEventLoopGroup(1), workers = new NioEventLoopGroup(4);
+  private static int workerCount() {
+    int workers = Integer.parseInt(Application.env("NETTY_WORKERS", "4"));
+    if (workers < 1 || workers > 128) throw new IllegalArgumentException("NETTY_WORKERS");
+    return workers;
+  }
+
+  private final EventLoopGroup boss = new NioEventLoopGroup(1);
+  private final EventLoopGroup workers = new NioEventLoopGroup(workerCount());
   private final ChannelGroup all = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
   private final Map<String, byte[]> assets = new HashMap<>();
   private final Arena arena;
@@ -212,6 +223,8 @@ final class Network implements AutoCloseable {
             return;
           }
           nextControl = now + 1_000_000_000L;
+          if (p.name != null || p.working) return;
+          p.binary = r.binary();
           arena.auth(p, r.name().toLowerCase(Locale.ROOT), r.password(), r.op().equals("register"));
         }
         case "stats", "match", "cancel" -> {

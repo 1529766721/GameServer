@@ -9,4 +9,5 @@ message Request {
   double angle = 6;
   bool fire = 7;
   bool reload = 8;
+  bool binary = 9; // login or register: request binary snapshots
 }

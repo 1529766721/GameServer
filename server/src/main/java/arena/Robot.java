@@ -23,15 +23,29 @@ public final class Robot {
     out.flush();
   }
 
+  record Message(JsonObject json, Battle.Frame frame) {
+    String type() { return frame == null ? json.get("type").getAsString() : "frame"; }
+  }
+
   static JsonObject read(DataInputStream in) throws IOException {
+    Message message = receive(in);
+    if (message.frame() != null) throw new IOException("需要 JSON 控制包");
+    return message.json();
+  }
+
+  static Message receive(DataInputStream in) throws IOException {
     if (in.readUnsignedShort() != Wire.MAGIC
         || in.readUnsignedByte() != 1
-        || in.readByte() != 1
-        || in.readInt() != 4000) throw new IOException("响应头错误");
+        || in.readByte() != 1) throw new IOException("响应头错误");
+    int type = in.readInt();
     in.readInt();
     int len = in.readInt();
     if (len < 0 || len > 65536) throw new IOException();
-    return JsonParser.parseString(new String(in.readNBytes(len), UTF_8)).getAsJsonObject();
+    var data = in.readNBytes(len);
+    if (data.length != len) throw new EOFException();
+    if (type == Snapshot.TYPE) return new Message(null, Snapshot.decode(data));
+    if (type != 4000) throw new IOException("响应类型未知");
+    return new Message(JsonParser.parseString(new String(data, UTF_8)).getAsJsonObject(), null);
   }
 
   // 所有人共用同一测量窗口。直方图以毫秒为桶，避免保存每条快照的时间戳。
@@ -55,6 +69,15 @@ public final class Robot {
         gaps.incrementAndGet((int) Math.min(30000, (now - last + 999999) / 1000000));
     }
 
+    Map<Integer, Long> histogram() {
+      Map<Integer, Long> buckets = new TreeMap<>();
+      for (int i = 0; i < gaps.length(); i++) {
+        long count = gaps.get(i);
+        if (count > 0) buckets.put(i, count);
+      }
+      return buckets;
+    }
+
     int percentile(int p) {
       long count = 0;
       for (int i = 0; i < gaps.length(); i++) count += gaps.get(i);
@@ -71,6 +94,7 @@ public final class Robot {
     }
   }
 
+  private final boolean binary = Boolean.parseBoolean(Application.env("ROBOT_BINARY", "true"));
   private final long scheduled = Long.parseLong(Application.env("BENCH_START", "0"));
   private final String run = UUID.randomUUID().toString().substring(0, 8);
   // 本地集群压测可按完整十人组均匀落区，避免机器人补位改变负载。
@@ -113,11 +137,11 @@ public final class Robot {
       var out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream()));
       var in = new DataInputStream(new BufferedInputStream(s.getInputStream()));
       send(out, new Wire.Request("register", account, UUID.randomUUID().toString(),
-          0, 0, 0, 0, false, false));
+          0, 0, 0, 0, false, false, binary));
       long last = Long.MIN_VALUE;
       while (!stopping) {
-        var packet = read(in);
-        switch (packet.get("type").getAsString()) {
+        var packet = receive(in);
+        switch (packet.type()) {
           case "welcome" -> {
             admissions.release();
             admitted = true;
@@ -129,12 +153,13 @@ public final class Robot {
             Thread.startVirtualThread(() -> pump(s, out));
           }
           case "frame", "delta" -> {
+            if ((packet.frame() != null) != binary) throw new IOException("快照协商不一致");
             long now = System.nanoTime();
             Window w = window;
             if (w != null) w.frame(id, now, last);
             last = now;
           }
-          case "end", "error", "kick" -> throw new IOException("未完成测量: " + packet.get("type"));
+          case "end", "error", "kick" -> throw new IOException("未完成测量: " + packet.type());
         }
       }
     } catch (Exception e) {
@@ -214,6 +239,7 @@ public final class Robot {
               throw new IOException("集群时钟偏差或连接异常");
           }
           System.out.println("begin=" + n);
+          long startedMs = System.currentTimeMillis();
           Window w = new Window(n, seconds);
           window = w;
           while (System.nanoTime() < w.end && errors.get() == 0) Thread.sleep(20);
@@ -225,6 +251,24 @@ public final class Robot {
               n, active.get(), complete, errors.get(), w.frames.sum(), w.minFrames(),
               w.inputs.sum()/playerSeconds, w.frames.sum()/playerSeconds,
               w.percentile(50), w.percentile(95), w.percentile(99));
+          if (scheduled != 0 || "1".equals(System.getenv("ROBOT_REPORT"))) {
+            var report = new LinkedHashMap<String, Object>();
+            report.put("job", Application.env("BENCH_JOB", "local"));
+            report.put("worker", Integer.parseInt(Application.env("JOB_COMPLETION_INDEX", "0")));
+            report.put("scheduled", scheduled);
+            report.put("startMs", startedMs);
+            report.put("seconds", seconds);
+            report.put("target", n);
+            report.put("active", active.get());
+            report.put("complete", complete);
+            report.put("binary", binary);
+            report.put("errors", errors.get());
+            report.put("inputs", w.inputs.sum());
+            report.put("frames", w.frames.sum());
+            report.put("minFrames", w.minFrames());
+            report.put("gapsMs", w.histogram());
+            System.out.println("ARENA_SAMPLE " + new Gson().toJson(report));
+          }
           // 脚本采集完 /metrics 后再允许加人或关闭连接，避免末档在线人数提前下降。
           if ("1".equals(System.getenv("ROBOT_METRICS_ACK")) && System.in.read() != '+')
             throw new IOException("未收到指标采集确认");

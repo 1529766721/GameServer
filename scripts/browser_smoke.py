@@ -13,7 +13,13 @@ with sync_playwright() as playwright:
 
     def login(name, op):
         page = browser.new_page(viewport={"width": 1100, "height": 780})
-        page.goto("http://127.0.0.1:8080/")
+        page.goto("http://127.0.0.1:" + os.getenv("WEB_PORT", "8080") + "/")
+        page.evaluate("""() => {
+          window.binaryFrames = 0;
+          socket.addEventListener('message', event => {
+            if (event.data instanceof ArrayBuffer) window.binaryFrames++;
+          });
+        }""")
         page.wait_for_function("socket.readyState === 1")
         page.fill("#name", name)
         page.fill("#password", password)
@@ -26,6 +32,7 @@ with sync_playwright() as playwright:
     first.click("#match")
     second.click("#match")
     first.wait_for_function("active && current && current.tick > 5")
+    assert first.evaluate("window.binaryFrames > 0")
     assert first.evaluate("current.players.some(p => p.name === 'b" + suffix + "')")
     room = first.inner_text("#status")
     first.mouse.move(840, 400)
@@ -36,6 +43,7 @@ with sync_playwright() as playwright:
     first.mouse.up()
     resumed = login("a" + suffix, "login")
     resumed.wait_for_function("active && current && current.tick > 10")
+    assert resumed.evaluate("window.binaryFrames > 0")
     assert resumed.inner_text("#status") == room
     first.wait_for_function("!retry")
     resumed.wait_for_function("document.querySelector('#hint').textContent.includes('已入账')", timeout=45000)

@@ -10,8 +10,32 @@ let walls=[[225,125,55,150],[225,445,55,150],[920,125,55,150],[920,445,55,150],
 const send=(op,params={})=>{
   if(socket?.readyState===1)socket.send(JSON.stringify({op,...params}));
 };
+// 与 Snapshot.java 对应。4001 只用于 TCP，WebSocket 直接收到大端序负载。
+function decodeSnapshot(buffer){
+  const d=new DataView(buffer);
+  let i=0;
+  const u8=()=>d.getUint8(i++), i16=()=>{const n=d.getInt16(i);i+=2;return n;};
+  const i32=()=>{const n=d.getInt32(i);i+=4;return n;};
+  const f64=()=>{const n=d.getFloat64(i);i+=8;return n;};
+  if(u8()!==1)throw Error('未知快照版本');
+  const tick=i32(),left=i32(),blue=i32(),red=i32(),count=u8(),bullets=i16();
+  if(count<2||count>10||bullets<0)throw Error('快照数量异常');
+  const players=[],shots=[];
+  for(let k=0;k<count;k++){
+    const len=u8();
+    if(!len||len>16)throw Error('玩家名长度异常');
+    const name=String.fromCharCode(...new Uint8Array(buffer,i,len));
+    i+=len;
+    players.push({name,team:u8(),x:i16(),y:i16(),hp:u8(),ammo:u8(),angle:f64(),
+      kills:i32(),deaths:i32(),respawn:i16(),reload:i16(),ack:i32()});
+  }
+  if(i+bullets*9!==buffer.byteLength)throw Error('快照长度异常');
+  for(let k=0;k<bullets;k++)shots.push({id:i32(),x:i16(),y:i16(),team:u8()});
+  return {type:'frame',data:{tick,left,blue,red,players,shots}};
+}
 function connect(){
   const ws=socket=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
+  ws.binaryType='arraybuffer';
   ws.onopen=()=>{
     $('status').textContent='● 服务器在线';
     if(credentials)send('login',credentials);
@@ -25,7 +49,7 @@ function connect(){
     }
   };
   ws.onmessage=e=>{
-    const {type,data:d}=JSON.parse(e.data);
+    const {type,data:d}=typeof e.data==='string'?JSON.parse(e.data):decodeSnapshot(e.data);
     switch(type){
       case 'error':
         $('notice').textContent=d;
@@ -84,7 +108,7 @@ function panel(title,hint){
 $('auth').onsubmit=e=>{
   e.preventDefault();
   if(socket.readyState!==1){$('notice').textContent='连接尚未就绪';return;}
-  credentials={name:$('name').value,password:$('password').value};
+  credentials={name:$('name').value,password:$('password').value,binary:true};
   send(e.submitter?.value||'login',credentials);
 };
 for(const op of ['match','cancel','stats'])$(op).onclick=()=>send(op);

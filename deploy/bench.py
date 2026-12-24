@@ -10,6 +10,8 @@ def benchmark(image, workers, players, start, seconds):
         raise ValueError("require 10..500 players per worker and at most 100000 total")
     # Use only in an isolated namespace with disposable accounts, never alongside live traffic.
     env = [{"name": "BENCH_NAMESPACE", "valueFrom": {"fieldRef": {"fieldPath": "metadata.namespace"}}},
+           {"name": "BENCH_JOB", "valueFrom": {"fieldRef": {
+               "fieldPath": "metadata.labels['batch.kubernetes.io/controller-uid']"}}},
            {"name": "BENCH_START", "value": str(start)}]
     container = dict(name="clients", image=image, env=env,
                      args=["robot", str(players), str(seconds), "3"],
@@ -18,7 +20,7 @@ def benchmark(image, workers, players, start, seconds):
     pod = dict(automountServiceAccountToken=False, restartPolicy="Never", containers=[container])
     return dict(apiVersion="batch/v1", kind="Job",
                 metadata={"name": "arena-sample", "namespace": "arena-bench"},
-                spec=dict(completions=workers, parallelism=workers, backoffLimit=0,
+                spec=dict(completionMode="Indexed", completions=workers, parallelism=workers, backoffLimit=0,
                           activeDeadlineSeconds=3600, template={"spec": pod}))
 
 
