@@ -1,4 +1,4 @@
-# 独立测试栈，使用独立数据卷和回环端口。docker compose -p arena-lab -f compose.cluster.yaml up --build
+# 本地多区服，使用独立数据卷和回环端口。docker compose -p arena-lab -f compose.cluster.yaml up --build
 x-db-env: &db
   DB_URL: "jdbc:mysql://mysql:3306/arena?allowPublicKeyRetrieval=true&sslMode=PREFERRED&connectTimeout=5000&socketTimeout=10000"
   DB_USER: arena

@@ -55,7 +55,7 @@ class SnapshotTest {
          var modern = new ClusterTest.Client(gateway.tcpPort)) {
       old.send("register", "old");
       old.until("welcome");
-      Robot.send(modern.out, new Wire.Request("register", "new", "demo-password", 0,
+      TestWire.send(modern.out, new Wire.Request("register", "new", "demo-password", 0,
           0, 0, 0, false, false, true));
       modern.until("welcome");
       old.send("match", null);
@@ -63,10 +63,10 @@ class SnapshotTest {
       var start = old.until("start").get("data");
       assertEquals(start, modern.until("start").get("data"));
       var legacy = old.until("frame").get("data");
-      var compact = Robot.receive(modern.in).frame();
+      var compact = TestWire.receive(modern.in).frame();
       assertEquals(Arena.JSON.fromJson(legacy, Battle.Frame.class), compact);
       old.until("delta");
-      assertTrue(Robot.receive(modern.in).frame().tick() > compact.tick());
+      assertTrue(TestWire.receive(modern.in).frame().tick() > compact.tick());
     }
   }
 }

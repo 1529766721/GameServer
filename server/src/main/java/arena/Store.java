@@ -26,6 +26,8 @@ final class Store implements AutoCloseable {
     c.setPassword(pass);
     c.setMaximumPoolSize(Integer.parseInt(Application.env("DB_POOL", "6")));
     c.setMinimumIdle(1);
+    c.setConnectionTimeout(5000);
+    c.setValidationTimeout(2000);
     pool = new HikariDataSource(c);
     cache = redis.isBlank() ? null : new JedisPooled(redis, 6379);
     try (Connection db = pool.getConnection();
@@ -45,6 +47,14 @@ final class Store implements AutoCloseable {
     refresh();
   }
 
+  boolean available() {
+    try (var db = pool.getConnection()) {
+      return db.isValid(2);
+    } catch (SQLException e) {
+      return false;
+    }
+  }
+
   private byte[] hash(String secret, byte[] salt) throws GeneralSecurityException {
     return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
         .generateSecret(new PBEKeySpec(secret.toCharArray(), salt, 600000, 256))
@@ -57,24 +67,29 @@ final class Store implements AutoCloseable {
     if (register) {
       byte[] salt = new byte[16];
       new SecureRandom().nextBytes(salt);
+      byte[] digest = hash(secret, salt);
       try (Connection db = pool.getConnection();
           var s = db.prepareStatement("INSERT INTO accounts(name,salt,digest) VALUES(?,?,?)")) {
         s.setString(1, name);
         s.setBytes(2, salt);
-        s.setBytes(3, hash(secret, salt));
+        s.setBytes(3, digest);
         s.executeUpdate();
         return true;
       } catch (SQLIntegrityConstraintViolationException duplicate) {
         return false;
       }
     }
+    byte[] salt, digest;
     try (Connection db = pool.getConnection();
         var s = db.prepareStatement("SELECT salt,digest FROM accounts WHERE name=?")) {
       s.setString(1, name);
       try (var r = s.executeQuery()) {
-        return r.next() && MessageDigest.isEqual(hash(secret, r.getBytes(1)), r.getBytes(2));
+        if (!r.next()) return false;
+        salt = r.getBytes(1);
+        digest = r.getBytes(2);
       }
     }
+    return MessageDigest.isEqual(hash(secret, salt), digest);
   }
 
   // 持久化后即使进程退出，使用相同 ZONE_ID 的实例仍可继续入账。

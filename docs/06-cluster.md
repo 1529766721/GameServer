@@ -1,104 +1,79 @@
-# 网关和多区服部署
+# Kubernetes 部署与维护
 
-目标为 10 万玩家在约 1 万个独立 5V5 房间中对战。当前是可运行的分区实现，尚未完成 10 万真实并发验收。原单机启动命令保持可用。旧文档描述的单进程限制和历史性能数据仍适用于对应版本。
+## 第一次启动
 
-## 一台机器试运行
-
-```sh
-mvn clean package
-python scripts/cluster_test.py --zones 2 --players 100 --seconds 60
-```
-
-脚本只在回环接口启动进程，按十人一组为每个区挑选测试账号，以免补位改变房间数。区域使用各自的临时 H2 库，账号不互通。脚本校验各区汇总在线数、房间数、网关连接数、输入、快照、网关异常和过载。退出码 2 表示未通过质量线。测试输出中的 P99 是相邻快照接收间隔。
-
-要体验共享 MySQL 的版本，在本地未提交的 .env 配置 DB_PASSWORD，保持原 compose 项目不变。
+使用支持 policy/v1 的 Kubernetes 集群、可用的集群 DNS、动态持久卷和支持 NetworkPolicy 的网络插件。管理机准备 Python 3.9+ 和 kubectl。如果镜像尚未构建，还需要 Docker 和镜像仓库的推送权限。使用独立命名空间。镜像平台需要匹配节点 CPU 架构。
 
 ```sh
-docker compose -p arena-lab -f compose.cluster.yaml up --build -d
-docker compose -p arena-lab -f compose.cluster.yaml logs -f gateway zone0 zone1
-docker compose -p arena-lab -f compose.cluster.yaml down
+kubectl config get-contexts
+kubectl --context my-cluster get storageclass
+docker login registry.example.com
+python3 deploy/cluster.py --context my-cluster --namespace arena \
+  --image registry.example.com/team/arena:v1 --publish --apply
 ```
 
-待 MySQL 和两个区服完成启动后访问 http://127.0.0.1:18080/ 或连接 TCP 19090。停止容器不会删除独立的 lab-db 卷。同区玩家才能匹配，少人时按原有超时规则补机器人。
+将示例上下文和仓库替换成实际值。已有可拉取的镜像时去掉 `--publish`。私有应用镜像可提前在对应命名空间创建拉取凭据，再加 `--pull-secret registry-auth`。若无默认存储类，首次安装加 `--storage-class 名称 --storage 10Gi`。脚本默认只输出 JSON 清单。指定 `--apply` 才通过 kubectl 写入，指定 `--publish` 才构建并推送镜像。
 
-## 数据流与故障边界
-
-```mermaid
-flowchart TD
-    C[浏览器与 TCP 机器人] --> L[内部四层负载均衡]
-    L --> A[网关 A]
-    L --> B[网关 B]
-    A --> X[区服 0]
-    A --> Y[区服 1 至 N]
-    B --> X
-    B --> Y
-    X --> SQL[(MySQL)]
-    Y --> SQL
-```
-
-- 客户端协议不变。每个玩家在网关对应一个前端和一个后端连接。网关处理 HTTP、WebSocket 和 TCP。TCP 认证后普通包直接转发，浏览器输入转为后端二进制协议。区服只编码一次快照负载。每条连接独立维护写缓冲，慢连接会被断开。
-- 相同的小写账号通过 Jump Consistent Hash 选择同一区服。网关共享完全相同且顺序固定的 ZONES。重连可经其他网关接回原房间。网关故障时原区服保留房间；区服故障时该区内存中的进行中对局会丢失。不会自动把账号转到其他区开第二场。
-- 每区维护本地匹配队列、在线连接、路由及独立战斗分片。大厅按批创建房间，将新房间安排给已分配房间较少的分片。没有跨区匹配，也不会自动搬迁热点账号。更新网关数量无需重分区。修改区服数量或顺序时必须先暂停入口、排空对局和结算，再同步切换所有网关的路由表，禁止混用不同版本。
-- 结算线程先把战绩写入 pending_games，再按 game_id 唯一键和原有事务发奖，最后清理待办。相同 ZONE_ID 启动和每 15 秒最多回放 128 局，提交后清理前崩溃也不会重复发奖。end 到待办首次写入之间仍有进程故障窗口。入库连续失败三次时需告警和人工核对。下线前检查待办已清零，不能直接删除有待办的区服身份。每区 ZONE_ID 必须唯一且稳定。
-- 集群示例关闭旧版排行榜 Redis 缓存，直接查询共享 MySQL。评估后可在首次建表后执行一次 deploy/mysql-indexes.sql，查询执行计划确认索引。线上应单独规划数据库并发、慢查询、备份及连接代理。
-
-## 配置
-
-| 环境变量 | 作用 |
-|---|---|
-| ZONES | gateway 模式必填，按序给出 host:port，以逗号分隔 |
-| GATEWAY_LIMIT | 单个网关最多处理的游戏连接，默认 5000，集群模板 2500 |
-| ZONE_ID | 默认 local，多区时使用稳定的区服实例名 |
-| MAX_ONLINE / MAX_ROOMS | 新玩家与开房上限，集群模板分别为 350 和 40，已在对局中的重连可优先返回 |
-| MATCH_BATCH | 每 100 ms 最多创建的房间数，默认 32，集群模板 16 |
-| SHARDS / DB_POOL | 单区战斗线程数和数据库连接池上限，模板分别为 2、4 |
-
-网关通过 `java -jar server/target/server-1.0.jar gateway` 启动。网关 /metrics 统计已发送游戏消息的连接、上游异常和过载。区服 /metrics 增加 waiting、settling、shardRounds、snapshotPayloadBytes。后者为广播负载字节的估算，不包含帧头与重传。慢轮次比例使用同一时间段 slowShards 增量除以 shardRounds 增量。settling 仅表示内存任务，另需查询 pending_games。
-
-## Kubernetes 内网模板
-
-构建仓库 Dockerfile 的镜像并使用固定版本。deploy/cluster.py 输出 Kubernetes List，默认 2 个稳定区服和 2 个网关。脚本只生成配置，不会创建集群和计费资源。部署前需提供命名空间中的 arena-db Secret，包括 DB_URL、DB_USER、DB_PASSWORD 三个键，指向独立 MySQL 数据库。不把密钥放进 Git。区服使用 StatefulSet 的固定 DNS 和 OnDelete 更新策略。网关的 ClusterIP Service 提供 HTTP、WebSocket 和 TCP。集群需支持 NetworkPolicy。不要将明文协议或 /metrics 直接暴露到公网。
+安装按数据库、区服、网关的顺序进行。每一阶段等待 rollout 完成，默认每阶段最多 20 分钟，可用 `--timeout 60m` 调整。重复应用复用已有密码和持久卷。执行中断后先查看 Pod 事件。若初始化阶段两个 Secret 只建成一个，先确认备份和卷状态，脚本不会覆盖现有凭据。
 
 ```sh
-python deploy/cluster.py --image registry.example/arena:v1 > arena.json
+kubectl --context my-cluster -n arena get pods,svc,pvc,pdb
+kubectl --context my-cluster -n arena port-forward service/arena-edge 8080:8080 9090:9090
 ```
 
-模板保留入口防护、TLS、外部鉴权、容量预留、监控告警和数据库高可用给实际部署环境。对外开放前还需设置每源连接速率、未认证连接上限、合理的文件描述符和负载均衡空闲超时。网关每名玩家占两条连接。对局中节点重启不能无损迁移，发布前先演练网关重连和区服停机。
+浏览器打开 [岸线行动](http://127.0.0.1:8080/)。端口转发只通向一个网关 Pod，Pod 替换后需要重新执行。默认不创建公网 IP。对外提供网页时由入口代理终止 TLS，保留 Host 和 WebSocket Upgrade，转发 /、/index.html、/game.js、/style.css 与 /ws 到 arena-edge:8080。不要公开 /metrics、探针、区服或数据库。独立 TCP 使用受保护的四层入口，游戏端口本身不提供 TLS。
 
-## 如何验证 10 万人目标
+## 资源与数据
 
-先在隔离的 arena-bench 命名空间创建 arena-test-db Secret，使用一次性测试库。带 --bench 的模板设置 3600 秒局长并指定该命名空间。不能与真实玩家共用。下列命令仅生成 JSON，不发起流量。
+| 资源 | 默认值 | 职责 |
+|---|---|---|
+| arena-edge Deployment | 2 个副本 | 网页、WebSocket、TCP、账号分区，单网关连接上限 2500 |
+| arena-zone StatefulSet | 2 个副本 | 每区 2 个战斗分片、最多 350 在线、40 个房间 |
+| arena-mysql StatefulSet | 1 个副本 | 共享数据库，默认申请 10 GiB 持久卷 |
+| arena-db Secret | 首次创建 | 区服 JDBC 地址、用户名和随机密码 |
+| arena-root Secret | 首次创建 | MySQL 初始化用的独立管理员密码 |
+
+以上均为配置值。内置 MySQL 是单实例，默认连接上限 200，每区连接池上限 4。节点资源要给系统进程和更新期间额外网关留余量。单副本服务的 PDB 会阻止最后一个 Pod 被自愿驱逐，维护节点前需安排停机或迁移。备份数据库和 Secret，PVC 无法代替备份。修改 Secret 不会同步修改已有数据库密码。不要删除命名空间来升级。
+
+外部 MySQL 模式需要先创建库以及同一命名空间的 `arena-db` Secret，包含 DB_URL、DB_USER、DB_PASSWORD。DB_URL 使用完整的 JDBC MySQL 地址并按数据库要求配置证书。区服初始化需要建表和读写权限。如已把三项参数准备在权限受限的本地文件，可执行以下命令。
 
 ```sh
-python deploy/cluster.py --bench --image registry.example/arena:v1 --zones 2 --gateways 2 > lab.json
-python deploy/bench.py --image registry.example/arena:v1 --workers 2 --players 50 --seconds 60 --start $(($(date +%s)+180)) > job.json
+kubectl --context my-cluster create namespace arena-ext
+kubectl --context my-cluster -n arena-ext create secret generic arena-db --from-env-file=/secure/arena.env
+python3 deploy/cluster.py --context my-cluster --namespace arena-ext --external-db \
+  --image registry.example.com/team/arena:v1 --apply
 ```
 
-- 在集群侧先检查配置、可用资源和限额，服务就绪后再选择统一采样时刻。运行时要求各节点时钟同步。每个 Job 进程每 100 ms 最多引入一名新玩家，测量前持续正常战斗。客户端只能通过专用命名空间的 arena-edge 服务连接，不接受外部目标地址。错过指定时间、人数不足或快照质量未达到标准都会让任务失败。确认所有 Pod 的目标人数、active 与 complete，不能把不同时间运行的任务相加。
-- 分级验证 100、1000、10000、50000、100000 人。按单区平均 250 人推算，最终一档可用 400 区、64 网关、400 个各带 250 个玩家的压测进程作为**待验证**的配置。对应参数为 --zones 400 --gateways 64 和 --workers 400 --players 250。各区人数随账号分布变化。不是每个区都满十人一组，超时会补机器人。不能由副本数推断实际承载量。
-- 模板每个 Pod 申请 2 核。该示例共申请 1728 核，未包括数据库与系统开销。400 个区服最多打开 1600 个数据库连接。需在小档位测出 CPU、堆外内存、登录吞吐与带宽后重算。10 万玩家按浏览器 30 Hz 输入、常规 15 Hz 快照估算为每秒 300 万个输入和 150 万次快照下发，单份 1000 字节时仅下行负载就约 12 Gbit/s，网关与区服间还会有内部流量。
-- 每个压测进程要求全员完成、平均输入至少 29.5 Hz、单人最低快照至少 14.5 Hz、间隔 P99 在 100 ms 以内。任务成功仅覆盖客户端条件。还需要同步核对区服在线数之和、参与房间、拒绝数、慢帧、输入覆盖、错误与结算积压，并对长局、跨局、集中重连、故障恢复和持续数小时的稳定性单独验收。不能平均各客户端 P99 得到全局 P99。
+数据库连接参数不要提交到仓库。按需执行 [索引脚本](../deploy/mysql-indexes.sql)。不要让两套集群用相同区服 ID 同时写同一数据库。切换数据库前单独迁移数据并停止原写入端。
 
-## 开发环境记录
+## 上线、升级与扩容
 
-- 路由测试用 100000 个不同的 test 加数字账号，400 个区服分配最少 199 人、最多 301 人、平均 250 人。测试还验证大小写归一和尾部增区时的映射变化。
-- `java -Xmx2g -cp engine/target/classes arena.BattleScale 10000 300` 在共享环境中创建 1 万个独立 Battle 和 10 万个角色，执行 3000 万次输入，创建 1500 万份玩家视图。10 秒模拟时间用时 7.066 秒，排除初始化。离线并行计算没有处理真实网络、序列化、调度器和数据库，不能证明支持 10 万人在线。
-- 同机 TCP 测试使用 JDK 21、9 个可见处理器、两个独立 H2 区服、一个网关和一个机器人 JVM，每进程最大堆 1 GiB，每区两个战斗线程。保持原有体验标准，质量不合格时保留记录。旧版单机测试与这些测试的进程拓扑不同。
+- 新版本使用新镜像标签，重复部署时保留原有拓扑、存储和数据库选项。区服使用稳定名称 arena-zone-0、arena-zone-1 等，网关基于有序 DNS 列表路由。滚动升级时新旧协议必须兼容。
+- /livez 供启动与存活探针使用。/readyz 在两个监听端口启动后就绪。区服后台周期检查数据库，连接故障时暂停开局并撤出就绪端点，已有连接继续处理战斗。网关的就绪状态只代表自身监听。目标区服不可达时返回错误，避免错误改派账号。
+- 默认每局 300 秒。正常 SIGTERM 触发区服停止匹配、通知排队玩家、等待最多 330 秒完成房间和结算。Pod 终止宽限期为 365 秒。用 --seconds 调整局长时两段时限联动。接近超时仍可能中断，强制删除、节点故障或进程崩溃无法恢复内存战场。
+- 保持区服列表不变可用 --gateways 调整网关数。替换网关会断开对应连接，客户端可重新登录。调整 --zones 必须安排维护窗口，先封闭新登录和匹配，等所有区服的 rooms、waiting、settling 清零，处理完待办，再将 arena-edge 缩到 0 并等待旧 Pod 全部退出。按新数量重新运行安装命令，全部就绪再恢复入口。不要直接单独扩缩区服或混用不同路由表。
 
-| TCP 客户端 | 秒数 | 输入 Hz | 快照 Hz | 间隔 P99 ms | 输入丢弃增量 | 结果 |
-|---:|---:|---:|---:|---:|---:|---|
-| 200 | 30 | 29.95 | 15.00 | 106 | 0 | 未通过，初版还将指标连接计入网关人数，后已修复 |
-| 100 | 30 | 29.99 | 15.01 | 90 | 1 | 未通过 |
-| 200 | 60 | 29.82 | 15.00 | 120 | 0 | 未通过 |
-| 100 | 60 | 29.71 | 15.00 | 117 | 0 | 未通过 |
+## 维护开关
 
-同机四个 JVM 都可见全部 9 个处理器。为了减少 JVM 自动配置的 GC 和工作线程数，下面的对照组为每个 JVM 设置 -XX:ActiveProcessorCount=2（仅影响 JVM 估算，未绑定 CPU）。保留相同判定线。当前 cluster_test.py 使用此设置。
+通过命名空间内的 ConfigMap 控制匹配，无需重启区服。以下命令适合 Bash。
 
-| TCP 客户端 | 秒数 | 输入 Hz | 快照 Hz | 间隔 P99 ms | 输入丢弃增量 | 结果 |
-|---:|---:|---:|---:|---:|---:|---|
-| 100 | 60 | 29.82 | 15.00 | 107 | 0 | 未通过 |
-| 200 | 60 | 29.31 | 15.00 | 134 | 0 | 未通过 |
+```sh
+kubectl --context my-cluster -n arena patch configmap arena-control --type merge -p '{"data":{"paused":"true"}}'
+```
 
-对照组降低了 100 人时的 P99，但 200 人时输入频率和 P99 均变差。不能据此推荐生产环境的处理器数量。两区服的 60 秒窗口中所有客户端都完成了测量，网关未记录过载或上游异常。上述多进程测试没有任何档位同时通过全部质量线。没有验证 10 万在线，也不能将主分支的单进程结果外推到网关版。还需在独立的发压、网关与区服主机上采集每跳时延、调度等待、CPU 和 GC，再确定单实例容量。
+kubelet 异步更新挂载文件，区服每隔约 5 秒读取。各分区切换时间可能不同，等每个区服的 /metrics 显示 maintenance 为 true 再进行维护。排队玩家会被送回大厅，已有战斗继续运行，允许局内重连。区服仍保持就绪，以便接收重连。部署脚本会保留已有开关。自行应用完整渲染清单时应保留原开关值。结束维护后执行以下命令。
 
-本次验证包含 21 个 Java 测试、两个部署渲染测试（python -m unittest discover -s deploy）、Compose 文件静态解析、浏览器脚本语法检查与真实 WebSocket 协议回归。未运行 Docker、MySQL 或 Kubernetes。部署配置仅用于准备隔离环境，未创建外部资源。
+```sh
+kubectl --context my-cluster -n arena patch configmap arena-control --type merge -p '{"data":{"paused":"false"}}'
+```
+
+## 故障定位
+
+```sh
+kubectl --context my-cluster -n arena get events --sort-by=.metadata.creationTimestamp
+kubectl --context my-cluster -n arena logs arena-zone-0 --tail=100
+kubectl --context my-cluster -n arena logs deployment/arena-edge --tail=100
+kubectl --context my-cluster -n arena port-forward pod/arena-zone-0 18080:8080
+```
+
+转发后从本机访问 [区服指标](http://127.0.0.1:18080/metrics)。PVC Pending 优先查看存储类，ImagePullBackOff 查看镜像名和拉取凭据，区服反复重启查看数据库权限和网络策略。只生成清单并自行使用 kubectl 时，需要自己管理命名空间、Secret、部署顺序与拓扑切换。

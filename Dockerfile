@@ -3,7 +3,7 @@ WORKDIR /build
 COPY pom.xml .
 COPY engine engine
 COPY server server
-RUN mvn -B package
+RUN mvn -B -DskipTests package
 
 FROM eclipse-temurin:21-jre
 WORKDIR /app

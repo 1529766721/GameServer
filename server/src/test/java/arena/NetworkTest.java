@@ -16,13 +16,13 @@ class NetworkTest {
       socket.setSoTimeout(15000);
       var out = new DataOutputStream(socket.getOutputStream());
       var in = new DataInputStream(socket.getInputStream());
-      Robot.send(
+      TestWire.send(
           out, new Wire.Request("register", "player", "somepassword", 0, 0, 0, 0, false, false));
-      assertEquals("welcome", Robot.read(in).get("type").getAsString());
-      Robot.send(out, new Wire.Request("match", null, null, 0, 0, 0, 0, false, false));
+      assertEquals("welcome", TestWire.read(in).get("type").getAsString());
+      TestWire.send(out, new Wire.Request("match", null, null, 0, 0, 0, 0, false, false));
       boolean start = false, full = false, delta = false, end = false, saved = false;
       for (int i = 0; i < 30 && !saved; i++) {
-        var msg = Robot.read(in);
+        var msg = TestWire.read(in);
         switch (msg.get("type").getAsString()) {
           case "start" -> start = true;
           case "frame" -> full = msg.getAsJsonObject("data").getAsJsonArray("players").size() == 10;

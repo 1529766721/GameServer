@@ -35,7 +35,7 @@ sequenceDiagram
     C->>N: input
     N->>B: 向该房间的 RoomInputs 投递消息
     B->>B: 每帧按玩家合并输入，再推进一次战斗
-    B-->>C: delta 或 frame
+    B-->>C: 二进制快照或兼容 JSON
     B->>L: 对局结束，移除路由
     L-->>C: end
     L->>D: 提交不可变战绩
@@ -48,7 +48,7 @@ sequenceDiagram
 1. `Network.InputHandler.channelRead0`。一个连接有独立 Pipeline。EventLoop 可以照看多个连接。这里收到的 TCP 缓冲区由 SimpleChannelInboundHandler 自动释放，跨线程传递玩家名、连接身份和不可变的 Battle.Input，不传 ByteBuf。
 2. `Arena.auth`。密码校验交给固定四个工作线程，等待队列容量 256。耗时工作结束后回到 lobby，才写 online。数据库繁忙时拒绝新任务并提示用户。
 3. `Arena.command`。waiting 是 LinkedHashMap，重复点击匹配使用 putIfAbsent，不会把排队时间刷新。取消与成局谁先生效由大厅的执行顺序决定。
-4. `Arena.match`。大厅按轮询选一个 Shard，先登记 routes，再把房间交给对应的单线程调度器。双方按照进入顺序交替分队，当前没有按段位排序。
+4. `Arena.match`。大厅优先选房间少的 Shard，轮换比较起点，先登记 routes，再把房间交给对应的单线程调度器。双方按照进入顺序交替分队，当前没有按段位排序。
 5. `Room.step`。观察线程名 battle-0 或 battle-1。每个分片可以持有多个房间，同一分片的房间依次执行。一个慢房间会影响同分片的其他房间。
 6. `Battle.advance` 和 `Battle.hit`。网络线程不直接扣血。调试时看 Player 中的 hp、cooldown、ammo 如何变化，最后在 Room.broadcast 比较快照。
 
@@ -68,4 +68,4 @@ online、waiting、routes 仅由 lobby 修改。Peer 保存连接和当前房间
 
 ## 从单机向多进程扩展
 
-当前 routes 的值是本 JVM 中的 Room，不能传给另一台机器。若拆分网关与战斗进程，可将 playerId、房间号、战斗节点和会话代次组成外部路由。网关持有 Channel，战斗服持有权威状态。跨机重连还要解决路由失效和旧节点继续写入的问题。这里只讨论扩展思路，仓库没有实现跨节点迁移。
+网关维护前端连接，按账号计算区服编号，并复用同一条后端 TCP 连接转发操作。区服内的 routes 只引用本 JVM 中的 Room。网关重启后可重新登录原区，区服进程退出则丢失正在进行的房间。StatefulSet 提供稳定名称，MySQL 保存战绩和已提交的结算待办。两者都不能恢复内存中的战场。详见 [部署与维护](06-cluster.md)。

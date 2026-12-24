@@ -24,14 +24,6 @@ import org.springframework.context.annotation.*;
 @Configuration(proxyBeanMethods = false)
 public class Application {
   public static void main(String[] args) throws Exception {
-    if (args.length > 0 && args[0].equals("snapshot-bench")) {
-      BattleScale.run(Arrays.copyOfRange(args, 1, args.length), frame -> Snapshot.encode(frame).length);
-      return;
-    }
-    if (args.length > 0 && args[0].equals("robot")) {
-      Robot.main(Arrays.copyOfRange(args, 1, args.length));
-      return;
-    }
     if (args.length > 0 && args[0].equals("gateway")) {
       var gateway = new Gateway(env("ZONES", ""), Integer.parseInt(env("GATEWAY_LIMIT", "5000")));
       var net = new Network(null, gateway, env("BIND", "127.0.0.1"),
@@ -39,6 +31,8 @@ public class Application {
       Runtime.getRuntime().addShutdownHook(new Thread(net::close));
       return;
     }
+    if (args.length > 0 && !args[0].startsWith("--"))
+      throw new IllegalArgumentException("用法: java -jar server.jar [gateway]");
     SpringApplication app = new SpringApplication(Application.class);
     app.setWebApplicationType(WebApplicationType.NONE);
     app.setBannerMode(Banner.Mode.OFF);
@@ -86,6 +80,7 @@ final class Network implements AutoCloseable {
   private final Map<String, byte[]> assets = new HashMap<>();
   private final Arena arena;
   private final Gateway gateway;
+  private volatile boolean accepting;
   final int webPort, tcpPort;
 
   Network(Arena arena, String bind, int web, int tcp) throws Exception {
@@ -104,6 +99,7 @@ final class Network implements AutoCloseable {
       }
       webPort = listen(bind, web, true);
       tcpPort = listen(bind, tcp, false);
+      accepting = true;
       System.out.printf("Arena | http://%s:%d | TCP %d%n", bind, webPort, tcpPort);
     } catch (Exception e) {
       close();
@@ -159,14 +155,16 @@ final class Network implements AutoCloseable {
         return;
       }
       if (path.equals("/")) path = "/index.html";
-      byte[] body =
+      boolean probe = path.equals("/readyz") || path.equals("/livez");
+      boolean unavailable = path.equals("/readyz") && (!accepting || arena != null && !arena.ready());
+      byte[] body = probe ? (unavailable ? "unavailable" : "ok").getBytes(UTF_8) :
           path.equals("/metrics") ? JSON.toJson(gateway == null ? arena.metrics() : gateway.metrics()).getBytes(UTF_8) : assets.get(path);
       var result =
           new DefaultFullHttpResponse(
               HttpVersion.HTTP_1_1,
-              body == null ? HttpResponseStatus.NOT_FOUND : HttpResponseStatus.OK,
+              body == null ? HttpResponseStatus.NOT_FOUND : unavailable ? HttpResponseStatus.SERVICE_UNAVAILABLE : HttpResponseStatus.OK,
               body == null ? Unpooled.EMPTY_BUFFER : Unpooled.wrappedBuffer(body));
-      String mime =
+      String mime = probe ? "text/plain" :
           path.endsWith(".js")
               ? "application/javascript"
               : path.endsWith(".css")
@@ -249,6 +247,9 @@ final class Network implements AutoCloseable {
   }
 
   public void close() {
+    boolean running = accepting;
+    accepting = false;
+    if (running && arena != null) arena.drain();
     all.close().awaitUninterruptibly();
     boss.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly();
     workers.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly();

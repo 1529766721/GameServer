@@ -13,8 +13,8 @@ class WireTest {
   void splitAndCoalesced() throws Exception {
     var input = new Wire.Request("input", "", "", 7, 1, -1, .4, true, false);
     var bytes = new ByteArrayOutputStream();
-    Robot.send(new DataOutputStream(bytes), input);
-    Robot.send(new DataOutputStream(bytes), input);
+    TestWire.send(new DataOutputStream(bytes), input);
+    TestWire.send(new DataOutputStream(bytes), input);
     var channel = new EmbeddedChannel(Network.framer());
     byte[] raw = bytes.toByteArray();
     assertFalse(channel.writeInbound(Unpooled.wrappedBuffer(raw, 0, 13)));

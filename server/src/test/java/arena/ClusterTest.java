@@ -43,13 +43,13 @@ class ClusterTest {
     }
 
     void send(String op, String name) throws Exception {
-      Robot.send(out, new Wire.Request(op, name, name == null ? null : "demo-password",
+      TestWire.send(out, new Wire.Request(op, name, name == null ? null : "demo-password",
           0, 0, 0, 0, false, false));
     }
 
     JsonObject until(String type) throws Exception {
       for (int i = 0; i < 150; i++) {
-        var data = Robot.read(in);
+        var data = TestWire.read(in);
         String received = data.get("type").getAsString();
         if (received.equals("error")) fail(data.toString());
         if (type.equals(received)) return data;

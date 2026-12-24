@@ -33,13 +33,4 @@ public final class Grid {
       }
     return ids;
   }
-
-  public static void main(String[] args) {
-    var rng = new Random(42);
-    List<Point> points = new ArrayList<>();
-    for (int i = 0; i < 1000; i++) points.add(new Point(i, rng.nextInt(4000), rng.nextInt(4000)));
-    Grid grid = new Grid(400, points);
-    long count = points.stream().mapToLong(p -> grid.visible(p).size()).sum();
-    System.out.println("broadcast=999000 visible=" + count);
-  }
 }

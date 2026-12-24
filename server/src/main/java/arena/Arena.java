@@ -57,6 +57,65 @@ final class Arena implements AutoCloseable {
   }
 
   private final Store store;
+  private final ScheduledExecutorService health = Executors.newSingleThreadScheduledExecutor();
+  private volatile boolean dbReady = true, draining;
+  private final String pauseFile = env("MAINTENANCE_FILE", "");
+  private volatile boolean maintenance;
+  private final int drainSeconds = Integer.parseInt(env("DRAIN_SECONDS", "0"));
+
+  boolean ready() {
+    return dbReady && !draining;
+  }
+
+  private void releaseQueue() {
+    for (String name : waiting.keySet()) {
+      Peer peer = online.get(name);
+      if (peer != null) {
+        peer.send("lobby", true);
+        peer.send("error", "区服维护中");
+      }
+    }
+    waiting.clear();
+    queued = 0;
+  }
+
+  // ConfigMap 由 kubelet 原子替换。暂停期间仍允许局内玩家重连。
+  private void refreshHealth() {
+    if (!pauseFile.isBlank()) {
+      try {
+        String flag = java.nio.file.Files.readString(java.nio.file.Path.of(pauseFile)).trim();
+        boolean pause = !"false".equalsIgnoreCase(flag);
+        if (pause != maintenance) lobby.execute(() -> {
+          maintenance = pause;
+          if (pause) releaseQueue();
+        });
+      } catch (java.io.IOException e) {
+        System.err.println("无法读取维护配置，保留现有状态");
+      }
+    }
+    dbReady = store.available();
+  }
+
+  // 在大厅线程封住匹配入口，等待最后一场结算提交后再关闭 Netty。
+  void drain() {
+    if (drainSeconds <= 0 || lobby.isShutdown()) return;
+    long deadline = System.nanoTime() + SECONDS.toNanos(drainSeconds);
+    try {
+      lobby.submit(() -> {
+        draining = true;
+        releaseQueue();
+      }).get(drainSeconds, SECONDS);
+      while (System.nanoTime() < deadline) {
+        if (lobby.submit(() -> rooms == 0 && outstanding.get() == 0).get(1, SECONDS)) return;
+        MILLISECONDS.sleep(200);
+      }
+      System.err.println("区服排空超时 " + zone);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    } catch (ExecutionException | TimeoutException e) {
+      System.err.println("大厅排空失败 " + e);
+    }
+  }
   private final ScheduledExecutorService lobby =
       Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().name("lobby").factory());
   private final ThreadPoolExecutor io =
@@ -103,7 +162,10 @@ final class Arena implements AutoCloseable {
     this.waitMs = waitMs;
     this.store = store;
     if (shards.length < 1 || seconds < 1 || seconds > 3600) throw new IllegalArgumentException();
+    if (drainSeconds < 0 || drainSeconds > 7200) throw new IllegalArgumentException("DRAIN_SECONDS");
     Arrays.setAll(shards, Shard::new);
+    maintenance = !pauseFile.isBlank();
+    health.scheduleWithFixedDelay(this::refreshHealth, 0, 5, SECONDS);
     writer.scheduleWithFixedDelay(this::recover, 0, 15, SECONDS);
     lobby.scheduleAtFixedRate(this::match, 100, 100, MILLISECONDS);
   }
@@ -111,6 +173,9 @@ final class Arena implements AutoCloseable {
   Map<String, Object> metrics() {
     return Map.ofEntries(
         Map.entry("online", users),
+        Map.entry("maintenance", maintenance),
+        Map.entry("draining", draining),
+        Map.entry("databaseReady", dbReady),
         Map.entry("inBattle", inBattle.get()),
         Map.entry("bootMillis", bootMillis),
         Map.entry("rooms", rooms),
@@ -131,6 +196,10 @@ final class Arena implements AutoCloseable {
 
   void auth(Peer p, String name, String password, boolean create) {
     if (p.working || p.name != null) return;
+    if (create && (draining || maintenance)) {
+      p.send("error", "区服维护中");
+      return;
+    }
     p.working = true;
     try {
       io.execute(
@@ -148,6 +217,11 @@ final class Arena implements AutoCloseable {
                   if (!ok) {
                     p.working = false;
                     p.send("error", "账号或密码错误，或该账号已注册");
+                    return;
+                  }
+                  if ((maintenance || draining) && !routes.containsKey(name)) {
+                    p.working = false;
+                    p.send("error", "区服维护中");
                     return;
                   }
                   if (online.size() >= maxOnline && !online.containsKey(name) && !routes.containsKey(name)) {
@@ -225,6 +299,10 @@ final class Arena implements AutoCloseable {
           if (routes.containsKey(p.name)) return;
           switch (op) {
             case "match" -> {
+              if (maintenance || !ready()) {
+                p.send("error", "区服暂不接受新对局");
+                return;
+              }
               waiting.putIfAbsent(p.name, System.nanoTime());
               p.send("waiting", waiting.size());
             }
@@ -238,7 +316,7 @@ final class Arena implements AutoCloseable {
 
   // 大厅串行拥有等待队列和路由。人数不足时以机器人填满空位。
   private void match() {
-    if (outstanding.get() >= 256) return;
+    if (maintenance || !ready() || outstanding.get() >= 256) return;
     for (int i = 0; i < batch && rooms < maxRooms && !waiting.isEmpty(); i++) {
       if (waiting.size() < 10
           && NANOSECONDS.toMillis(System.nanoTime() - waiting.firstEntry().getValue()) < waitMs)
@@ -494,6 +572,7 @@ final class Arena implements AutoCloseable {
   }
 
   public void close() {
+    health.shutdownNow();
     for (Shard shard : shards) shard.loop.shutdownNow();
     io.shutdownNow();
     lobby.shutdownNow();
