@@ -55,10 +55,40 @@ public final class Robot {
     final AtomicLongArray gaps = new AtomicLongArray(30001);
     final LongAdder frames = new LongAdder(), inputs = new LongAdder();
     final AtomicIntegerArray received;
+    // 每个 id 只有一个收包线程。只统计窗口内本人 ack 的严格增长，排除预热残留。
+    final AtomicIntegerArray lastAck;
+    final AtomicLongArray progressed, longestPause;
+
+    void acknowledge(int id, long now, int ack) throws IOException {
+      if (now < start || now >= end) return;
+      int previous = lastAck.getAndSet(id, ack);
+      if (previous < 0) return;
+      if (ack < previous) throw new IOException("输入确认倒退");
+      if (ack == previous) return;
+      long last = progressed.getAndSet(id, now);
+      longestPause.set(id, Math.max(longestPause.get(id), now - last));
+    }
+
+    int responsive() {
+      int count = 0;
+      for (int i = 0; i < received.length(); i++) {
+        long last = progressed.get(i);
+        if (last > start && Math.max(longestPause.get(i), end - last) <= 10_000_000_000L)
+          count++;
+      }
+      return count;
+    }
 
     Window(int n, int seconds) {
       end = start + seconds * 1_000_000_000L;
       received = new AtomicIntegerArray(n);
+      lastAck = new AtomicIntegerArray(n);
+      progressed = new AtomicLongArray(n);
+      longestPause = new AtomicLongArray(n);
+      for (int i = 0; i < n; i++) {
+        lastAck.set(i, -1);
+        progressed.set(i, start);
+      }
     }
 
     void frame(int id, long now, long last) {
@@ -156,7 +186,16 @@ public final class Robot {
             if ((packet.frame() != null) != binary) throw new IOException("快照协商不一致");
             long now = System.nanoTime();
             Window w = window;
-            if (w != null) w.frame(id, now, last);
+            if (w != null) {
+              if (binary) {
+                int ack = -1;
+                for (var player : packet.frame().players())
+                  if (account.equals(player.name())) { ack = player.ack(); break; }
+                if (ack < 0) throw new IOException("快照缺少本人或确认号无效");
+                w.acknowledge(id, now, ack);
+              }
+              w.frame(id, now, last);
+            }
             last = now;
           }
           case "end", "error", "kick" -> throw new IOException("未完成测量: " + packet.type());
@@ -246,9 +285,11 @@ public final class Robot {
           window = null;
           double playerSeconds = (double) n * seconds;
           boolean complete = errors.get() == 0 && active.get() == n && System.nanoTime() >= w.end;
+          int responsive = w.responsive();
+          if (binary && seconds >= 10) complete &= responsive == n;
           System.out.printf(Locale.ROOT,
-              "target=%d active=%d complete=%s errors=%d frames=%d minFrames=%d inputHz=%.2f snapshotHz=%.2f p50Ms=%d p95Ms=%d p99Ms=%d%n",
-              n, active.get(), complete, errors.get(), w.frames.sum(), w.minFrames(),
+              "target=%d active=%d complete=%s errors=%d frames=%d minFrames=%d responsive=%d inputHz=%.2f snapshotHz=%.2f p50Ms=%d p95Ms=%d p99Ms=%d%n",
+              n, active.get(), complete, errors.get(), w.frames.sum(), w.minFrames(), responsive,
               w.inputs.sum()/playerSeconds, w.frames.sum()/playerSeconds,
               w.percentile(50), w.percentile(95), w.percentile(99));
           if (scheduled != 0 || "1".equals(System.getenv("ROBOT_REPORT"))) {
@@ -260,6 +301,7 @@ public final class Robot {
             report.put("seconds", seconds);
             report.put("target", n);
             report.put("active", active.get());
+            report.put("responsive", responsive);
             report.put("complete", complete);
             report.put("binary", binary);
             report.put("errors", errors.get());

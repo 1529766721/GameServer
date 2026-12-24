@@ -29,4 +29,21 @@ class RobotTest {
     assertEquals(67, w.percentile(50));
     assertEquals(100, w.percentile(99));
   }
+
+  @Test
+  void ackMustAdvanceThroughoutWindow() throws Exception {
+    var w = new Robot.Window(2, 20);
+    long t = w.start, second = 1_000_000_000L;
+    w.acknowledge(0, t - 1, 1);
+    w.acknowledge(0, t, 50);
+    w.acknowledge(0, t + second, 50);
+    w.acknowledge(1, t, 1);
+    w.acknowledge(1, t + 11 * second, 2);
+    assertEquals(0, w.responsive());
+    w.acknowledge(0, t + 6 * second, 51);
+    assertEquals(0, w.responsive());
+    w.acknowledge(0, t + 15 * second, 52);
+    assertEquals(1, w.responsive());
+    assertThrows(java.io.IOException.class, () -> w.acknowledge(0, t + 16 * second, 51));
+  }
 }

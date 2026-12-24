@@ -5,7 +5,7 @@ from report import aggregate
 
 def sample(i, n=250):
     return dict(job="trial", worker=i, scheduled=100, startMs=100000 + i % 200,
-                target=n, active=n, complete=True, binary=True, seconds=60, errors=0,
+                target=n, responsive=n, active=n, complete=True, binary=True, seconds=60, errors=0,
                 inputs=n*1800, frames=n*900, minFrames=900, gapsMs={"67": n*899})
 
 
@@ -28,7 +28,7 @@ class ReportTest(unittest.TestCase):
     def test_missing_duplicates_mixed_or_truncated(self):
         a, b = sample(0), sample(1)
         changes = [dict(worker=0), dict(job="old"), dict(startMs=100251), dict(errors=1),
-                   dict(active=249), dict(gapsMs={"67": 25}), dict(complete=False)]
+                   dict(active=249), dict(responsive=249), dict(gapsMs={"67": 25}), dict(complete=False)]
         for rows in [[a]] + [[a, dict(b, **change)] for change in changes]:
             with self.assertRaises(ValueError):
                 aggregate(rows, 2, 250, 60, 100, "trial")

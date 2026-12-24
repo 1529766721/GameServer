@@ -33,6 +33,8 @@ def aggregate(samples, workers, players, seconds, start, job):
             raise ValueError(f"worker {idx}: incomplete traffic")
         if start and not 0 <= row["startMs"] - start * 1000 <= 250:
             raise ValueError(f"worker {idx}: clock outside sample window")
+        if start and row.get("responsive") != players:
+            raise ValueError(f"worker {idx}: missing or stalled input confirmations")
         starts.append(row["startMs"])
         buckets = {int(ms): n for ms, n in row["gapsMs"].items()}
         if (any(ms < 0 or ms > 30000 or type(n) is not int or n <= 0
@@ -51,7 +53,7 @@ def aggregate(samples, workers, players, seconds, start, job):
         raise ValueError("unsynchronised run")
     player_seconds = workers * players * seconds
     return dict(job=job, workers=workers, clients=workers * players,
-                commonWindowMs=seconds * 1000 - skew, intervals=sum(gaps.values()),
+                responsive=workers * players if start else None, commonWindowMs=seconds * 1000 - skew, intervals=sum(gaps.values()),
                 inputHz=round(total_inputs / player_seconds, 3),
                 snapshotHz=round(total_frames / player_seconds, 3),
                 p50Ms=percentile(gaps, 50), p95Ms=percentile(gaps, 95), p99Ms=percentile(gaps, 99),
